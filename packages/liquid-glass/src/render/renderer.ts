@@ -136,6 +136,46 @@ interface Layer {
   /** Where the layer holds what its signature says, CSS px. */
   valid: Region;
   usedAt: number;
+  /** The page version and surface damage version its valid boxes were last checked against. */
+  pageSeen: number;
+  damageSeen: number;
+  /**
+   * Changes whenever any of its pixels changes or stops being valid (frost made from it is
+   * stale). Unique across layers and their replacements, so a frost cache entry never mistakes
+   * a new layer for one it was made from.
+   */
+  content: number;
+}
+
+let contentStamp = 0;
+const nextContent = (): number => (contentStamp += 1);
+
+const emptyLayer = (): Layer => ({
+  target: null,
+  signature: "",
+  valid: [],
+  usedAt: 0,
+  pageSeen: 0,
+  damageSeen: 0,
+  content: nextContent(),
+});
+
+/**
+ * Remembered changes to one surface's drawn glass, newest last: the damage version of each and
+ * the screen CSS px it touched. Versions up to `floor` may have touched anything.
+ */
+interface SurfaceDamage {
+  floor: number;
+  entries: { version: number; box: Box }[];
+}
+
+/** Changes remembered per surface; older ones count as touching all of it. */
+const SURFACE_DAMAGE_LIMIT = 64;
+
+/** What a surface last saw of one source it reads (see `Renderer.changes`). */
+interface Watch {
+  seen: number;
+  changes: number;
 }
 
 /** What a level reads: a texture, the key frost is cached under, its signature and validity. */
@@ -157,8 +197,15 @@ export class Renderer {
   readonly atlas: Atlas;
   private gpu: Gpu | null;
   private readonly slots = new Map<number, Slot>();
-  private page: Layer = { target: null, signature: "", valid: [], usedAt: 0 };
+  private page: Layer = emptyLayer();
   private layers: Layer[] = [];
+  /** Bumps with every change to any surface's drawn glass (see `SurfaceDamage`). */
+  private damageVersion = 0;
+  private readonly damage = new Map<number, SurfaceDamage>();
+  /** Per surface and source it reads (see `changes`). */
+  private readonly watches = new Map<string, Watch>();
+  /** CSS px a page change may reach past where its items are (see `render`). */
+  private pageMargin = 3;
   private sceneWidth = 0;
   private sceneHeight = 0;
   private scrollVersion = 0;
@@ -206,6 +253,12 @@ export class Renderer {
     if (!slot) return;
     deleteTarget(this.gl, slot.labels);
     this.slots.delete(id);
+    // Its glass leaves the layers above through their structure (it is no longer drawn there).
+    this.damage.delete(id);
+    for (const key of this.watches.keys()) {
+      const [reader, source] = key.split(":");
+      if (reader === `${id}` || source === `${id}`) this.watches.delete(key);
+    }
   }
 
   display(patch: DisplayListPatch): void {
@@ -229,7 +282,7 @@ export class Renderer {
     this.gl = gl;
     this.atlas.restore(gl);
     this.list.invalidate();
-    this.page = { target: null, signature: "", valid: [], usedAt: 0 };
+    this.page = emptyLayer();
     this.layers = [];
     this.sceneWidth = 0;
     this.sceneHeight = 0;
@@ -278,6 +331,9 @@ export class Renderer {
     if (vw <= 0 || vh <= 0) return timings;
     // The backdrop is at device resolution unless the viewport is larger than a texture can be.
     const scale = Math.min(dpr, this.maxTexture / vw, this.maxTexture / vh);
+    // A page change reaches past an item's box by its anti-aliased edge and rounding to the
+    // backdrop's pixels, a device px each.
+    this.pageMargin = 3 / Math.min(1, scale);
     const pw = Math.max(1, Math.round(vw * scale));
     const ph = Math.max(1, Math.round(vh * scale));
     if (pw !== this.sceneWidth || ph !== this.sceneHeight) this.resizeScene(pw, ph);
@@ -324,13 +380,17 @@ export class Renderer {
       for (const plan of groups[level] ?? []) region = withBox(region, intersect(plan.paint, view));
       need[level] = region;
     }
+    // A level's layer holds the page and the glass of the levels below it. Its signature is what
+    // changes all of it (scrolling, its size, which surfaces it draws and where they sit); other
+    // changes, to the page or to a lower surface's glass, arrive as damage and repaint only the
+    // part of the layer they touch (see `ensurePage` and `ensureLayer`).
     const levels: Level[] = [];
     for (let level = 0; level < groups.length; level += 1) {
       const below = levels[level - 1];
       if (!below) {
         levels.push({
           key: "page",
-          signature: `${this.list.pageVersion}:${this.scrollVersion}:${pw}x${ph}`,
+          signature: `${this.scrollVersion}:${pw}x${ph}`,
           layer: this.page,
         });
         continue;
@@ -341,13 +401,8 @@ export class Renderer {
         levels.push(below);
         continue;
       }
-      const contents = lower.map((plan) => this.surfaceSignature(plan)).join(",");
-      const layer = (this.layers[level] ??= {
-        target: null,
-        signature: "",
-        valid: [],
-        usedAt: 0,
-      });
+      const contents = lower.map((plan) => this.placement(plan)).join(",");
+      const layer = (this.layers[level] ??= emptyLayer());
       levels.push({ key: `layer${level}`, signature: `${below.signature}|${contents}`, layer });
     }
     // Frost is shared by surfaces that read the same backdrop at the same sigma close to one
@@ -360,39 +415,42 @@ export class Renderer {
       frostNeed.set(id, withBox(frostNeed.get(id) ?? [], plan.read));
     }
     // What each placeholder shows depends only on the page where it reads and on the lower
-    // surfaces that overlap that region (with everything they depend on in turn): a lens gliding
-    // at one end of the page must not redraw, and re-present, glass at the other end.
+    // surfaces that overlap that region: where they sit, and their glass where it changed inside
+    // that region. A lens gliding at one end of the page, or a thumb sliding in a segmented
+    // control under the edge of a bar, must not redraw, and re-present, glass that doesn't read it.
+    // Surfaces are planned lowest first, so the damage of every lower one is known by then.
     const signatures = new Map<Plan, string>();
     const backdrops = new Map<Plan, string>();
-    for (const plan of plans) {
-      const parts = [`${this.list.pageStamp(plan.paint, this.lastOffsets)}`];
-      for (const lower of plans) {
-        if (lower === plan) break;
-        if (lower.surface.rank < plan.surface.rank && intersects(lower.footprint, plan.paint))
-          parts.push(signatures.get(lower) ?? "");
-      }
-      const screen = plan.surface.screen;
-      backdrops.set(
-        plan,
-        `${parts.join("|")}@${screen.x},${screen.y},${screen.width},${screen.height}:${this.scrollVersion}:${this.sceneWidth}x${this.sceneHeight}`,
-      );
-      signatures.set(
-        plan,
-        `${parts.join("|")}#${this.surfaceSignature(plan)}#${plan.dpr}:${this.sceneWidth}x${this.sceneHeight}`,
-      );
-    }
-    const dirty = plans.filter((plan) => {
-      const slot = this.slots.get(plan.surface.id);
-      return slot && slot.signature !== signatures.get(plan);
-    });
     // The device px of each dirty placeholder that differ from what it shows: often much less
     // than all of it (a lens moving in a still bar; glass moving with its shadow unchanged), and
     // sometimes nothing (only its opacity changed, which CSS applies). Only that is drawn, sent
     // through the GL canvas and copied, which is what presenting costs in Gecko and WebKit.
     const regions = new Map<Plan, Box>();
-    for (const plan of dirty) {
+    const dirty: Plan[] = [];
+    for (const plan of plans) {
+      const id = plan.surface.id;
+      const parts = [
+        `${this.changes(`${id}:0`, this.list.pageVersion, (since) => this.list.pageChangedSince(since, plan.paint, this.lastOffsets, this.pageMargin))}`,
+      ];
+      for (const lower of plans) {
+        if (lower === plan) break;
+        const lowerId = lower.surface.id;
+        if (lower.surface.rank < plan.surface.rank && intersects(lower.footprint, plan.paint))
+          parts.push(
+            `${this.placement(lower)}~${this.changes(`${id}:${lowerId}`, this.damageVersion, (since) => this.surfaceChangedSince(lowerId, since, plan.paint))}`,
+          );
+      }
+      const screen = plan.surface.screen;
+      const backdrop = `${parts.join("|")}@${screen.x},${screen.y},${screen.width},${screen.height}:${this.scrollVersion}:${this.sceneWidth}x${this.sceneHeight}`;
+      const signature = `${parts.join("|")}#${this.surfaceSignature(plan)}#${plan.dpr}:${this.sceneWidth}x${this.sceneHeight}`;
+      backdrops.set(plan, backdrop);
+      signatures.set(plan, signature);
       const slot = this.slots.get(plan.surface.id);
-      if (slot) regions.set(plan, this.changedRegion(plan, slot, backdrops.get(plan) ?? ""));
+      if (!slot || slot.signature === signature) continue;
+      dirty.push(plan);
+      const region = this.changedRegion(plan, slot, backdrop);
+      regions.set(plan, region);
+      if (!isEmpty(region)) this.damageSurface(plan, region);
     }
     const drawn = dirty.filter((plan) => !isEmpty(regions.get(plan) ?? EMPTY));
     timings.surfaces = drawn.length;
@@ -417,7 +475,11 @@ export class Renderer {
         if (!target) return null;
         frost = gpu.frost.ensure(
           `${level.key}#${cluster}`,
-          { target, signature: level.signature, valid: holding(level.layer.valid, need) },
+          {
+            target,
+            signature: `${level.signature}#${level.layer.content}`,
+            valid: holding(level.layer.valid, need),
+          },
           sigma,
           plan.gamma,
           need,
@@ -453,6 +515,7 @@ export class Renderer {
           level,
           levels[index - 1],
           groups[index - 1] ?? [],
+          groups.slice(0, index).flat(),
           need[index] ?? [],
           scale,
           view,
@@ -546,7 +609,7 @@ export class Renderer {
     this.gpu?.meter.forget();
     deleteTarget(this.gl, this.page.target);
     for (const layer of this.layers) deleteTarget(this.gl, layer?.target);
-    this.page = { target: null, signature: "", valid: [], usedAt: 0 };
+    this.page = emptyLayer();
     this.layers = [];
     this.sceneWidth = width;
     this.sceneHeight = height;
@@ -571,6 +634,105 @@ export class Renderer {
   private surfaceSignature(plan: Plan): string {
     const surface = plan.surface;
     return `${JSON.stringify(surface)}:${this.list.ownerVersion(surface.id)}:${this.scrollVersion}`;
+  }
+
+  /**
+   * Where and how a surface's glass is laid into the layers above it, apart from the glass
+   * itself: its place, size, stacking, opacity, its own items and the scrolling they follow. A
+   * change to any of these changes the layers wherever it is; a change to its glass only where
+   * the glass changed (see `damageSurface`).
+   */
+  private placement(plan: Plan): string {
+    const s = plan.surface;
+    return `${s.id}:${s.rank}:${s.screen.x},${s.screen.y},${s.screen.width},${s.screen.height}:${s.size.width}x${s.size.height}:${s.opacity}:${s.bleed.join(",")}:${s.labelsInGlass}:${this.list.ownerVersion(s.id)}:${this.scrollVersion}:${plan.dpr}`;
+  }
+
+  /** Remember that `region` (device px of its placeholder) of a surface's glass changes now. */
+  private damageSurface(plan: Plan, region: Box): void {
+    const { surface, dpr } = plan;
+    const [top, , , left] = surface.bleed;
+    const [kx, ky] = plan.scale;
+    const { x, y } = surface.screen;
+    // In screen CSS px, a little wider for rounding to device px at either end.
+    const box = expand(
+      [
+        x + (region[0] / dpr - left) * kx,
+        y + (region[1] / dpr - top) * ky,
+        x + (region[2] / dpr - left) * kx,
+        y + (region[3] / dpr - top) * ky,
+      ],
+      2,
+    );
+    this.damageVersion += 1;
+    let record = this.damage.get(surface.id);
+    if (!record) {
+      record = { floor: 0, entries: [] };
+      this.damage.set(surface.id, record);
+    }
+    record.entries.push({ version: this.damageVersion, box });
+    if (record.entries.length > SURFACE_DAMAGE_LIMIT) {
+      const dropped = record.entries.splice(0, SURFACE_DAMAGE_LIMIT / 2);
+      record.floor = dropped[dropped.length - 1]?.version ?? record.floor;
+    }
+  }
+
+  /** Whether surface `id`'s glass changed inside `read` (screen CSS px) after damage `version`. */
+  private surfaceChangedSince(id: number, version: number, read: Box): boolean {
+    const record = this.damage.get(id);
+    if (!record) return false;
+    if (record.floor > version) return true;
+    return record.entries.some((entry) => entry.version > version && intersects(entry.box, read));
+  }
+
+  /**
+   * How many times what a surface reads from one source (key `reader:source`, source 0 for the
+   * page) has changed: checked against the source's changes since the version last seen
+   * (`current` is the source's version now). Part of the surface's signature.
+   */
+  private changes(
+    key: string,
+    current: number,
+    changedSince: (version: number) => boolean,
+  ): number {
+    const watch = this.watches.get(key);
+    if (!watch) {
+      this.watches.set(key, { seen: current, changes: 0 });
+      return 0;
+    }
+    if (watch.seen !== current) {
+      if (changedSince(watch.seen)) watch.changes += 1;
+      watch.seen = current;
+    }
+    return watch.changes;
+  }
+
+  /**
+   * Bring a layer's valid boxes up to date with what changed since it was last looked at: the
+   * page, and the glass of `lower` (every surface drawn into it, at any depth). Boxes a change
+   * touched stop being valid, to be painted again where they are needed. False when a change
+   * may have touched anything (or is too old to be known): the whole layer is then stale.
+   */
+  private applyDamage(layer: Layer, lower: readonly Plan[]): boolean {
+    const boxes: Box[] = [];
+    if (layer.pageSeen !== this.list.pageVersion) {
+      const page = this.list.pageDamageSince(layer.pageSeen, this.lastOffsets, this.pageMargin);
+      if (!page) return false;
+      boxes.push(...page);
+    }
+    for (const plan of lower) {
+      const record = this.damage.get(plan.surface.id);
+      if (!record) continue;
+      if (record.floor > layer.damageSeen) return false;
+      for (const entry of record.entries)
+        if (entry.version > layer.damageSeen) boxes.push(entry.box);
+    }
+    if (!boxes.length) return true;
+    const kept = layer.valid.filter((box) => !boxes.some((damaged) => intersects(box, damaged)));
+    if (kept.length !== layer.valid.length) {
+      layer.valid = kept;
+      layer.content = nextContent();
+    }
+    return true;
   }
 
   /**
@@ -651,9 +813,18 @@ export class Renderer {
   /** Paint the page into `level`'s layer where `need` asks. */
   private ensurePage(gpu: Gpu, level: Level, need: Region, scale: number, view: Box): void {
     const layer = level.layer;
-    const current = layer.signature === level.signature && layer.target !== null;
-    const missing = current ? need.filter((box) => !covers(layer.valid, box)) : need;
+    const current =
+      layer.signature === level.signature && layer.target !== null && this.applyDamage(layer, []);
+    if (!current && layer.valid.length) {
+      layer.valid = [];
+      layer.content = nextContent();
+    }
+    layer.pageSeen = this.list.pageVersion;
+    layer.damageSeen = this.damageVersion;
+    layer.signature = level.signature;
+    const missing = need.filter((box) => !covers(layer.valid, box));
     if (!missing.length) return;
+    layer.content = nextContent();
     const gl = this.gl;
     layer.target ??= createTarget(gl, this.sceneWidth, this.sceneHeight);
     const painted: Box[] = [];
@@ -681,8 +852,7 @@ export class Renderer {
       painted.push(pixelsToCss(pixels, scale));
     }
     // Boxes that overlap join, so glass gliding over a still page keeps one growing box.
-    layer.valid = painted.reduce<Region>(withBox, current ? layer.valid : []);
-    layer.signature = level.signature;
+    layer.valid = painted.reduce<Region>(withBox, layer.valid);
   }
 
   private ensureLayer(
@@ -690,6 +860,7 @@ export class Renderer {
     level: Level,
     below: Level | undefined,
     lower: readonly Plan[],
+    drawnInto: readonly Plan[],
     need: Region,
     scale: number,
     view: Box,
@@ -698,9 +869,20 @@ export class Renderer {
     const layer = level.layer;
     const source = below?.layer.target;
     if (!below || !source) return;
-    const current = layer.signature === level.signature && layer.target !== null;
-    const missing = current ? need.filter((box) => !covers(layer.valid, box)) : need;
+    const current =
+      layer.signature === level.signature &&
+      layer.target !== null &&
+      this.applyDamage(layer, drawnInto);
+    if (!current && layer.valid.length) {
+      layer.valid = [];
+      layer.content = nextContent();
+    }
+    layer.pageSeen = this.list.pageVersion;
+    layer.damageSeen = this.damageVersion;
+    layer.signature = level.signature;
+    const missing = need.filter((box) => !covers(layer.valid, box));
     if (!missing.length) return;
+    layer.content = nextContent();
     const gl = this.gl;
     const target = (layer.target ??= createTarget(gl, this.sceneWidth, this.sceneHeight));
     const composed: Box[] = [];
@@ -779,8 +961,7 @@ export class Renderer {
       }
       composed.push(pixelsToCss(pixels, scale));
     }
-    layer.valid = composed.reduce<Region>(withBox, current ? layer.valid : []);
-    layer.signature = level.signature;
+    layer.valid = composed.reduce<Region>(withBox, layer.valid);
   }
 
   /** A surface's own items in its canvas space, for glass that draws its labels. */
@@ -1004,6 +1185,7 @@ export class Renderer {
         layer.target = null;
         layer.signature = "";
         layer.valid = [];
+        layer.content = nextContent();
       }
     }
   }

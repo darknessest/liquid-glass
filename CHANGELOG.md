@@ -46,6 +46,11 @@ Chrome, Safari, Firefox and Electron, and moves at the display's rate, up to 120
   surfaces costs about 40% less of the GPU process's time.
 - Readings of what is behind glass are spaced out, so glass that redraws every frame doesn't
   wait on the GPU every frame.
+- A change to the page, or to glass lower down, repaints only the part of the backdrop above it
+  that it touches, and redraws only the glass that reads that part. Before, any change repainted
+  each backdrop layer above the page whole and redrew every glass surface over it. Hovering rows
+  under a toolbar draws half as many surfaces, and switching pages in a wide window a third
+  fewer pixels.
 
 ### Breaking changes
 

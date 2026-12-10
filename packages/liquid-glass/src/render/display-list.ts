@@ -1,9 +1,17 @@
 import type { Atlas } from "./atlas";
-import type { Clip, DisplayListPatch, Item, Rgba, Scroller, SurfaceFrame } from "../protocol";
-import { type Box, expand, intersects } from "./rect";
+import type {
+  BoxShadow,
+  Clip,
+  DisplayListPatch,
+  Item,
+  Rgba,
+  Scroller,
+  SurfaceFrame,
+} from "../protocol";
+import { type Box, expand, intersects, isEmpty, union } from "./rect";
 
-/** How many page changes are remembered by place; older ones count as touching everything. */
-const DAMAGE_LIMIT = 256;
+/** How many page changes are remembered one by one; older ones are merged into a few boxes. */
+const DAMAGE_LIMIT = 512;
 
 /**
  * The worker's copy of the page's display list, and the instance data the item painter draws
@@ -40,6 +48,75 @@ export interface Group {
  */
 type Anchor = readonly [x: number, y: number, scaleX: number, scaleY: number];
 
+interface DamageEntry {
+  version: number;
+  scroller: number;
+  box: Box | null;
+}
+
+interface BoxDamage extends DamageEntry {
+  box: Box;
+}
+
+/** Per group (and scroller), merge damage entries that overlap or nearly touch. */
+function joinDamage(
+  entries: readonly DamageEntry[],
+  group: (entry: DamageEntry) => number,
+): DamageEntry[] {
+  const lists = new Map<string, BoxDamage[]>();
+  const anywhere = new Map<number, DamageEntry>();
+  for (const entry of entries) {
+    const key = group(entry);
+    if (!entry.box) {
+      const known = anywhere.get(key);
+      if (!known || known.version < entry.version) anywhere.set(key, entry);
+      continue;
+    }
+    const id = `${key}:${entry.scroller}`;
+    const list = lists.get(id) ?? [];
+    lists.set(id, list);
+    joinInto(list, { version: entry.version, scroller: entry.scroller, box: entry.box });
+  }
+  const out: DamageEntry[] = [...anywhere.values()];
+  for (const list of lists.values()) out.push(...list);
+  return out;
+}
+
+/**
+ * Add `entry` to `list`, joining it with entries whose bounding box is hardly larger than both
+ * (the newer version wins). A list that still grows long becomes one box.
+ */
+function joinInto(list: BoxDamage[], entry: BoxDamage): void {
+  let joined = entry;
+  for (let again = true; again;) {
+    again = false;
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const other = list[index];
+      if (!other) continue;
+      const both = union(joined.box, other.box);
+      if (boxArea(both) > 1.25 * (boxArea(joined.box) + boxArea(other.box))) continue;
+      joined = {
+        version: Math.max(joined.version, other.version),
+        scroller: joined.scroller,
+        box: both,
+      };
+      list.splice(index, 1);
+      again = true;
+    }
+  }
+  list.push(joined);
+  if (list.length > DAMAGE_LIMIT / 16) {
+    const all = list.splice(0);
+    list.push({
+      version: Math.max(...all.map((e) => e.version)),
+      scroller: joined.scroller,
+      box: all.map((e) => e.box).reduce(union),
+    });
+  }
+}
+
+const boxArea = (b: Box) => (isEmpty(b) ? 0 : (b[2] - b[0]) * (b[3] - b[1]));
+
 export class DisplayList {
   readonly items = new Map<number, Item>();
   private readonly clips = new Map<number, Clip>();
@@ -48,16 +125,19 @@ export class DisplayList {
   /** Bumps whenever the clip table may have changed. */
   clipVersion = 0;
 
-  /** Bumps when anything the page layer shows changes (page items, clips, scrollers, backdrop). */
-  pageVersion = 0;
   /**
-   * Where the page changed, newest last: the page version of the change, and the box it touched
+   * Bumps when anything the page layer shows changes (page items, clips, scrollers, backdrop),
+   * once per patch.
+   */
+  pageVersion = 0;
+  /** While a patch is applied, the page version its changes get. */
+  private patchVersion = 0;
+  /**
+   * Where the page changed, oldest first: the page version of the change, and the box it touched
    * in capture coordinates with the scroller it moves with (null: anywhere). Glass that reads
    * none of these boxes looks the same and is not redrawn.
    */
-  private damage: { version: number; scroller: number; box: Box | null }[] = [];
-  /** Every page version up to this one may have touched anything. */
-  private damageFloor = 0;
+  private damage: DamageEntry[] = [];
   private readonly ownerVersions = new Map<number, number>();
   private readonly anchors = new Map<number, Anchor>();
   private readonly waitingAnchor = new Set<number>();
@@ -83,6 +163,15 @@ export class DisplayList {
   private baseScroller = new Map<number, number>();
 
   apply(patch: DisplayListPatch, atlas: Atlas): void {
+    this.patchVersion = this.pageVersion + 1;
+    try {
+      this.applyPatch(patch, atlas);
+    } finally {
+      this.patchVersion = 0;
+    }
+  }
+
+  private applyPatch(patch: DisplayListPatch, atlas: Atlas): void {
     if (patch.reset) {
       for (const owner of this.ownerVersions.keys()) this.bump(owner);
       for (const item of this.items.values()) this.bump(item.owner);
@@ -291,50 +380,70 @@ export class DisplayList {
       this.ownerVersions.set(owner, (this.ownerVersions.get(owner) ?? 0) + 1);
       return;
     }
-    this.pageVersion += 1;
-    let box: Box | null = null;
-    if (item) {
-      const r = item.rect;
-      // A box's shadows paint outside it.
-      let reach = 0;
-      if (item.kind === "box")
-        for (const shadow of item.shadows)
-          reach = Math.max(
-            reach,
-            Math.max(Math.abs(shadow.x), Math.abs(shadow.y)) +
-              shadow.blur +
-              Math.max(0, shadow.spread),
-          );
-      box = [r.x - reach, r.y - reach, r.x + r.width + reach, r.y + r.height + reach];
-    }
-    this.damage.push({ version: this.pageVersion, scroller: item?.scroller ?? 0, box });
-    if (this.damage.length > DAMAGE_LIMIT) {
-      const dropped = this.damage.splice(0, DAMAGE_LIMIT / 2);
-      this.damageFloor = dropped[dropped.length - 1]?.version ?? this.damageFloor;
-    }
+    this.bumpPage(item?.scroller ?? 0, item ? paintBox(item) : null);
+  }
+
+  /** A change to the page inside `box` (capture coordinates of `scroller`; null: anywhere). */
+  private bumpPage(scroller: number, box: Box | null): void {
+    this.pageVersion = this.patchVersion || this.pageVersion + 1;
+    this.damage.push({ version: this.pageVersion, scroller, box });
+    if (this.damage.length > DAMAGE_LIMIT) this.mergeDamage();
   }
 
   /**
-   * The newest page version that changed anything inside `read` (screen CSS px), given this
-   * frame's scroll offsets. Equal stamps mean the page looks the same there.
+   * Merge the older half of the damage history into a few boxes per scroller, each with the
+   * newest version it holds, so asking what changed since any version still finds every place
+   * that did, a little less precisely. Changes of one patch share a version, and nobody has seen
+   * part of a patch, so they join freely. Changes of different patches are joined only when that
+   * alone leaves too many: then all but the newest patch's, which every reader of the page has
+   * seen by now (a reader that has not sees a few places change that did not).
    */
-  pageStamp(read: Box, offsets: Float32Array): number {
-    let stamp = this.damageFloor;
-    // Item boxes may grow a little in the painter (shadows, anti-aliasing).
-    const area = expand(read, 32);
+  private mergeDamage(): void {
+    const old = this.damage.splice(0, DAMAGE_LIMIT / 2);
+    const newest = old.reduce((most, entry) => Math.max(most, entry.version), 0);
+    let merged = joinDamage(old, (entry) => entry.version);
+    if (merged.length > DAMAGE_LIMIT / 4)
+      merged = joinDamage(old, (entry) => (entry.version === newest ? newest : 0));
+    this.damage.unshift(...merged);
+  }
+
+  /**
+   * Whether the page changed anything inside `read` (screen CSS px) after `version` (a past
+   * `pageVersion`), given this frame's scroll offsets. Changes are grown by `margin`, the CSS px
+   * an item's anti-aliased edge and rounding to the backdrop's pixels may add.
+   */
+  pageChangedSince(version: number, read: Box, offsets: Float32Array, margin: number): boolean {
+    if (version >= this.pageVersion) return false;
+    const area = expand(read, margin);
     for (const entry of this.damage) {
-      if (entry.version <= stamp) continue;
-      if (!entry.box) {
-        stamp = entry.version;
-        continue;
-      }
+      if (entry.version <= version) continue;
+      if (!entry.box) return true;
       const index = this.scrollerIndex.get(entry.scroller) ?? 0;
       const dx = offsets[index * 4] ?? 0;
       const dy = offsets[index * 4 + 1] ?? 0;
       const [x0, y0, x1, y1] = entry.box;
-      if (intersects([x0 + dx, y0 + dy, x1 + dx, y1 + dy], area)) stamp = entry.version;
+      if (intersects([x0 + dx, y0 + dy, x1 + dx, y1 + dy], area)) return true;
     }
-    return stamp;
+    return false;
+  }
+
+  /**
+   * Where the page changed after `version` (a past `pageVersion`), in screen CSS px at this
+   * frame's scroll offsets, grown by `margin` (see `pageChangedSince`). Null when a change may
+   * have touched anything.
+   */
+  pageDamageSince(version: number, offsets: Float32Array, margin: number): Box[] | null {
+    const boxes: Box[] = [];
+    for (const entry of this.damage) {
+      if (entry.version <= version) continue;
+      if (!entry.box) return null;
+      const index = this.scrollerIndex.get(entry.scroller) ?? 0;
+      const dx = offsets[index * 4] ?? 0;
+      const dy = offsets[index * 4 + 1] ?? 0;
+      const [x0, y0, x1, y1] = entry.box;
+      boxes.push(expand([x0 + dx, y0 + dy, x1 + dx, y1 + dy], margin));
+    }
+    return boxes;
   }
 
   /** Everything drawn inside `changed` clips, or clips nested in them. */
@@ -553,6 +662,30 @@ export function surfaceScale(surface: SurfaceFrame): [number, number] {
 function premultiply(color: Rgba): [number, number, number, number] {
   const a = color[3];
   return [color[0] * a, color[1] * a, color[2] * a, a];
+}
+
+/**
+ * How far past its rect a box's outer shadows reach: the item painter draws a shadow's quad its
+ * spread, offset and three standard deviations (1.5 blur radii) past the box (items.vert.glsl).
+ */
+function shadowReach(shadows: readonly BoxShadow[]): number {
+  let reach = 0;
+  for (const shadow of shadows)
+    reach = Math.max(
+      reach,
+      shadow.spread + 1.5 * shadow.blur + Math.max(Math.abs(shadow.x), Math.abs(shadow.y)),
+    );
+  return reach;
+}
+
+/**
+ * Where an item paints, in capture coordinates: its rect and, for a box, its outer shadows (the
+ * anti-aliased edge and rounding to pixels are left to the margin of whoever asks).
+ */
+function paintBox(item: Item): Box {
+  const r = item.rect;
+  const reach = item.kind === "box" ? shadowReach(item.shadows) : 0;
+  return [r.x - reach, r.y - reach, r.x + r.width + reach, r.y + r.height + reach];
 }
 
 function sameClip(a: Clip, b: Clip): boolean {
