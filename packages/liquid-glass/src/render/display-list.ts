@@ -4,11 +4,12 @@ import type {
   Clip,
   DisplayListPatch,
   Item,
+  Radii,
   Rgba,
   Scroller,
   SurfaceFrame,
 } from "../protocol";
-import { type Box, expand, intersects, isEmpty, union } from "./rect";
+import { type Box, expand, fromRect, intersect, intersects, isEmpty, union } from "./rect";
 
 /** How many page changes are remembered one by one; older ones are merged into a few boxes. */
 const DAMAGE_LIMIT = 512;
@@ -191,17 +192,21 @@ export class DisplayList {
     }
     for (const item of patch.upsert) {
       const previous = this.items.get(item.key);
-      if (previous) this.bump(previous.owner, previous);
-      this.bump(item.owner, item);
+      const reshaped = previous ? boxChange(previous, item) : null;
+      if (reshaped) for (const box of reshaped) this.bumpPage(item.scroller, box);
+      else {
+        if (previous) this.bump(previous.owner, previous);
+        this.bump(item.owner, item);
+      }
       this.items.set(item.key, item);
       this.anchors.delete(item.key);
       if (item.owner !== 0) this.waitingAnchor.add(item.key);
     }
     if (patch.clips.length || patch.scrollers.length || patch.reset) {
-      const changed = new Set<number>();
+      const changed = new Map<number, Box[] | null>();
       for (const clip of patch.clips) {
         const before = this.clips.get(clip.id);
-        if (!before || !sameClip(before, clip)) changed.add(clip.id);
+        if (!before || !sameClip(before, clip)) changed.set(clip.id, clipChange(before, clip));
         this.clips.set(clip.id, clip);
       }
       for (const scroller of patch.scrollers) this.scrollers.set(scroller.id, scroller);
@@ -446,20 +451,48 @@ export class DisplayList {
     return boxes;
   }
 
-  /** Everything drawn inside `changed` clips, or clips nested in them. */
-  private bumpClipped(changed: ReadonlySet<number>): void {
-    const inside = new Map<number, boolean>();
-    const within = (id: number): boolean => {
-      if (id === 0) return false;
-      const known = inside.get(id);
-      if (known !== undefined) return known;
-      inside.set(id, false);
+  /**
+   * Whatever `changed` clips, or clips nested in them, may now show differently: for each clip,
+   * where its coverage can have changed (see `clipChange`), or null for anywhere.
+   */
+  private bumpClipped(changed: ReadonlyMap<number, Box[] | null>): void {
+    // Per clip id, the changed clips on its chain.
+    const chains = new Map<number, number[]>();
+    const chain = (id: number): number[] => {
+      if (id === 0) return [];
+      const known = chains.get(id);
+      if (known) return known;
+      chains.set(id, []);
       const clip = this.clips.get(id);
-      const result = changed.has(id) || (clip !== undefined && within(clip.parent));
-      inside.set(id, result);
+      const above = clip ? chain(clip.parent) : [];
+      const result = changed.has(id) ? [id, ...above] : above;
+      chains.set(id, result);
       return result;
     };
-    for (const item of this.items.values()) if (within(item.clip)) this.bump(item.owner, item);
+    // Clips apply in item space (capture coordinates plus scrolling), before an owned item
+    // follows its surface, so the comparison holds for owned items too.
+    for (const item of this.items.values()) {
+      const ids = chain(item.clip);
+      if (!ids.length) continue;
+      const painted = paintBox(item);
+      const [x0, y0, x1, y1] = painted;
+      const reach: Box = [x0 - 1, y0 - 1, x1 + 1, y1 + 1];
+      for (const id of ids) {
+        const where = changed.get(id);
+        // Places are only comparable in the same scroller's coordinates.
+        if (!where || this.clips.get(id)?.scroller !== item.scroller) {
+          this.bump(item.owner, item);
+          break;
+        }
+        const touched = where.map((box) => intersect(reach, box)).filter((box) => !isEmpty(box));
+        if (!touched.length) continue;
+        if (item.owner !== 0) {
+          this.bump(item.owner);
+          break;
+        }
+        for (const box of touched) this.bumpPage(item.scroller, box);
+      }
+    }
   }
 
   private bumpAll(): void {
@@ -686,6 +719,114 @@ function paintBox(item: Item): Box {
   const r = item.rect;
   const reach = item.kind === "box" ? shadowReach(item.shadows) : 0;
   return [r.x - reach, r.y - reach, r.x + r.width + reach, r.y + r.height + reach];
+}
+
+/**
+ * Where a page box that only changed its rect can look different, in capture coordinates, or null
+ * when anything else about it changed. Its fill, border and shadows are drawn from distances to
+ * its rounded outline, so the same reasoning as for clips holds (see `outlineChange`), grown by
+ * how far the border reaches in and the shadows reach out (the painter draws a shadow up to
+ * 1.5 blur radii past its spread, half a blur more than `paintBox` counts).
+ */
+function boxChange(before: Item, after: Item): Box[] | null {
+  if (
+    before.kind !== "box" ||
+    after.kind !== "box" ||
+    before.owner !== 0 ||
+    after.owner !== 0 ||
+    before.scroller !== after.scroller ||
+    before.clip !== after.clip ||
+    before.order !== after.order ||
+    before.opacity !== after.opacity ||
+    before.radii.some((r, i) => r !== after.radii[i]) ||
+    before.fill.some((c, i) => c !== after.fill[i]) ||
+    before.border.some((w, i) => w !== after.border[i]) ||
+    before.borderColor.some((c, i) => c !== after.borderColor[i]) ||
+    before.shadows.length !== after.shadows.length ||
+    before.shadows.some((s, i) => {
+      const t = after.shadows[i];
+      return (
+        !t ||
+        s.x !== t.x ||
+        s.y !== t.y ||
+        s.blur !== t.blur ||
+        s.spread !== t.spread ||
+        s.color.some((c, j) => c !== t.color[j])
+      );
+    })
+  )
+    return null;
+  const slack = Math.max(0, ...before.border, shadowReach(before.shadows));
+  const r = before.rect;
+  const s = after.rect;
+  return outlineChange(
+    fromRect(r.x, r.y, r.width, r.height),
+    fromRect(s.x, s.y, s.width, s.height),
+    before.radii,
+    after.radii,
+    slack,
+  );
+}
+
+/**
+ * Where a clip that went from `before` to `after` can cover a pixel differently, in its capture
+ * coordinates, or null when it is new or moved to another parent or scroller.
+ */
+function clipChange(before: Clip | undefined, after: Clip): Box[] | null {
+  if (!before || before.parent !== after.parent || before.scroller !== after.scroller) return null;
+  const r = before.rect;
+  const s = after.rect;
+  return outlineChange(
+    fromRect(r.x, r.y, r.width, r.height),
+    fromRect(s.x, s.y, s.width, s.height),
+    before.radii,
+    after.radii,
+    0,
+  );
+}
+
+/**
+ * Where something drawn from the signed distance to a rounded rect can differ after the rect went
+ * from `a` to `b` (radii clockwise from the top left). In each quarter of the rect that distance
+ * depends only on that quarter's corner: away from the corner's radius it is the distance to the
+ * nearest edge, and anti-aliasing saturates a pixel from the edges. So only the bands the edges
+ * moved across and the squares of corners that moved or changed radius can change, grown by
+ * `slack` (how far from the outline the drawing reaches) and a pixel. A corner whose radius the
+ * painter may clamp to half the rect, once grown by `slack`, counts as changed.
+ */
+function outlineChange(a: Box, b: Box, radiiA: Radii, radiiB: Radii, slack: number): Box[] {
+  const left = Math.min(a[0], b[0]);
+  const top = Math.min(a[1], b[1]);
+  const right = Math.max(a[2], b[2]);
+  const bottom = Math.max(a[3], b[3]);
+  const out: Box[] = [];
+  for (const edge of [0, 2] as const)
+    if (a[edge] !== b[edge])
+      out.push([Math.min(a[edge], b[edge]), top, Math.max(a[edge], b[edge]), bottom]);
+  for (const edge of [1, 3] as const)
+    if (a[edge] !== b[edge])
+      out.push([left, Math.min(a[edge], b[edge]), right, Math.max(a[edge], b[edge])]);
+  const half = Math.min(a[2] - a[0], a[3] - a[1], b[2] - b[0], b[3] - b[1]) / 2;
+  for (let corner = 0; corner < 4; corner += 1) {
+    const ra = Math.max(0, radiiA[corner] ?? 0);
+    const rb = Math.max(0, radiiB[corner] ?? 0);
+    const from = cornerBox(a, ra, corner);
+    const to = cornerBox(b, rb, corner);
+    const same = ra === rb && from[0] === to[0] && from[1] === to[1] && ra + slack <= half;
+    if (same || (ra === 0 && rb === 0)) continue;
+    if (!isEmpty(from)) out.push(from);
+    if (!isEmpty(to)) out.push(to);
+  }
+  const grow = slack + 1;
+  return out.map((box) => [box[0] - grow, box[1] - grow, box[2] + grow, box[3] + grow]);
+}
+
+/** The square at a rounded corner (clockwise from the top left) its radius is drawn in. */
+function cornerBox(box: Box, radius: number, corner: number): Box {
+  const r = Math.min(radius, box[2] - box[0], box[3] - box[1]);
+  const x = corner === 0 || corner === 3 ? box[0] : box[2] - r;
+  const y = corner === 0 || corner === 1 ? box[1] : box[3] - r;
+  return [x, y, x + r, y + r];
 }
 
 function sameClip(a: Clip, b: Clip): boolean {
