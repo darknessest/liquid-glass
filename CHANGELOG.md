@@ -46,17 +46,16 @@ Chrome, Safari, Firefox and Electron, and moves at the display's rate, up to 120
   surfaces costs about 40% less of the GPU process's time.
 - Readings of what is behind glass are spaced out, so glass that redraws every frame doesn't
   wait on the GPU every frame.
-- A change to the page, or to glass lower down, repaints only the part of the backdrop above it
-  that it touches, and redraws only the glass that reads that part. Before, any change repainted
-  each backdrop layer above the page whole and redrew every glass surface over it. Hovering rows
-  under a toolbar draws half as many surfaces, and switching pages in a wide window a third
-  fewer pixels.
-- A box or clip that only changes size, like a card expanding in a list, counts as changed only
-  in the bands its edges move across and at the corners that move, not over all of it, so glass
-  reading the rest of it is not redrawn. Expanding a card under a sticky glass header draws 60%
-  fewer surfaces and 83% fewer pixels, and costs 10 to 14% less of the GPU process's time.
-- Backdrop caches keep only pixels they have painted. Resizes also repaint shadows that collapse
-  towards the box centre and clip edges whose antialiasing reaches beyond the changed band.
+- Page and glass changes invalidate the cached backdrop rectangles they touch. A rectangle is
+  repainted when glass needs it again. Glass whose backdrop inputs stay the same can keep its
+  picture.
+- A box or clip that only changes size, like a card expanding in a list, usually invalidates the
+  bands its edges move across and its changing corners. Boxes with negative-spread shadows use
+  their full paint bounds when they move or resize, so an inset or collapsed shadow is repainted
+  too.
+- Backdrop caches keep only pixels they have painted. Damage accounts for antialiasing at clip
+  edges, wider edges on compressed glass, and shadows shared by several shapes. When changes
+  across many scrollers fill the damage history, older changes count as one page-wide change.
 
 ### Breaking changes
 

@@ -401,7 +401,8 @@ export class DisplayList {
    * that did, a little less precisely. Changes of one patch share a version, and nobody has seen
    * part of a patch, so they join freely. Changes of different patches are joined only when that
    * alone leaves too many: then all but the newest patch's, which every reader of the page has
-   * seen by now (a reader that has not sees a few places change that did not).
+   * seen by now (a reader that has not sees a few places change that did not). If many scrollers
+   * still keep the history too long, the older half counts as a page-wide change.
    */
   private mergeDamage(): void {
     const old = this.damage.splice(0, DAMAGE_LIMIT / 2);
@@ -409,7 +410,9 @@ export class DisplayList {
     let merged = joinDamage(old, (entry) => entry.version);
     if (merged.length > DAMAGE_LIMIT / 4)
       merged = joinDamage(old, (entry) => (entry.version === newest ? newest : 0));
-    this.damage.unshift(...merged);
+    if (merged.length > DAMAGE_LIMIT / 4)
+      this.damage.unshift({ version: newest, scroller: 0, box: null });
+    else this.damage.unshift(...merged);
   }
 
   /**
@@ -750,15 +753,11 @@ function boxChange(before: Item, after: Item): Box[] | null {
     return null;
   const r = before.rect;
   const s = after.rect;
-  // The shadow shader clamps each half-size plus spread to zero. Once clamped, moving
-  // one edge can move the shadow along the opposite edge as its centre moves.
+  // Negative spread can put the moving shadow edge well inside the box edge's band.
+  // It can also collapse a shadow to the box centre, which moves with either edge.
   if (
-    before.shadows.some(
-      (shadow) =>
-        shadow.color[3] > 0 &&
-        ((r.width !== s.width && Math.min(r.width, s.width) / 2 + shadow.spread <= 0) ||
-          (r.height !== s.height && Math.min(r.height, s.height) / 2 + shadow.spread <= 0)),
-    )
+    (r.x !== s.x || r.y !== s.y || r.width !== s.width || r.height !== s.height) &&
+    before.shadows.some((shadow) => shadow.color[3] > 0 && shadow.spread < 0)
   )
     return null;
   const slack = Math.max(0, ...before.border, shadowReach(before.shadows));

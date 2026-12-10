@@ -121,6 +121,8 @@ interface Plan {
   readonly paint: Box;
   /** Screen CSS px the surface's canvas covers. */
   readonly footprint: Box;
+  /** Width of a backdrop device pixel in local CSS px, for composited antialiasing. */
+  readonly compositePixel: number;
   /** Frost sigma rounded to half px (0: none). */
   readonly sigma: number;
   readonly gamma: number;
@@ -355,7 +357,7 @@ export class Renderer {
     // 1. Plan.
     const plans = frame.surfaces
       .filter((surface) => this.slots.has(surface.id))
-      .map((surface) => planSurface(surface, view, dpr))
+      .map((surface) => planSurface(surface, view, dpr, scale))
       .sort((a, b) => a.surface.rank - b.surface.rank || a.surface.id - b.surface.id);
     // A surface only needs to sit a level above the lower-ranked surfaces it overlaps (it reads
     // where they are, or they read where it is). Surfaces that don't overlap share a level, so
@@ -451,7 +453,11 @@ export class Renderer {
       dirty.push(plan);
       const region = this.changedRegion(plan, slot, backdrop);
       regions.set(plan, region);
-      if (!isEmpty(region)) this.damageSurface(plan, region);
+      // A compressed surface's wider antialiasing can show in the backdrop even when
+      // the changed shape is clipped out of its own placeholder.
+      if (plan.compositePixel > 1 / plan.dpr) this.damageSurface(plan.surface.id, plan.footprint);
+      else if (!isEmpty(region))
+        this.damageSurface(plan.surface.id, this.screenDamage(plan, region));
     }
     const drawn = dirty.filter((plan) => !isEmpty(regions.get(plan) ?? EMPTY));
     timings.surfaces = drawn.length;
@@ -648,14 +654,14 @@ export class Renderer {
     return `${s.id}:${s.rank}:${s.screen.x},${s.screen.y},${s.screen.width},${s.screen.height}:${s.size.width}x${s.size.height}:${s.opacity}:${s.bleed.join(",")}:${s.labelsInGlass}:${this.list.ownerVersion(s.id)}:${this.scrollVersion}:${plan.dpr}`;
   }
 
-  /** Remember that `region` (device px of its placeholder) of a surface's glass changes now. */
-  private damageSurface(plan: Plan, region: Box): void {
+  /** Map a changed placeholder region from device px to screen CSS px. */
+  private screenDamage(plan: Plan, region: Box): Box {
     const { surface, dpr } = plan;
     const [top, , , left] = surface.bleed;
     const [kx, ky] = plan.scale;
     const { x, y } = surface.screen;
     // In screen CSS px, a little wider for rounding to device px at either end.
-    const box = expand(
+    return expand(
       [
         x + (region[0] / dpr - left) * kx,
         y + (region[1] / dpr - top) * ky,
@@ -664,11 +670,14 @@ export class Renderer {
       ],
       2,
     );
+  }
+
+  private damageSurface(id: number, box: Box): void {
     this.damageVersion += 1;
-    let record = this.damage.get(surface.id);
+    let record = this.damage.get(id);
     if (!record) {
       record = { floor: 0, entries: [] };
-      this.damage.set(surface.id, record);
+      this.damage.set(id, record);
     }
     record.entries.push({ version: this.damageVersion, box });
     if (record.entries.length > SURFACE_DAMAGE_LIMIT) {
@@ -783,10 +792,14 @@ export class Renderer {
       // Refraction, frost, tone and the one-pixel outline: inside the shapes, a few px past them.
       for (const shape of set.shapes) local = union(local, expand(rectBox(shape.rect), merge + 3));
     }
-    shapes.forEach((key, index) => {
-      if (key === before.shapes[index]) return;
+    for (const [index, key] of shapes.entries()) {
+      if (key === before.shapes[index]) continue;
+      // A shared shadow takes its distance from the offset bodies and its alpha from the
+      // nearest unshifted body. Changing one body can change the shadow cast by another.
+      if (index < set.bodyEnd && set.bodyEnd > 1 && (surface.material.shadow?.color[3] ?? 0) > 0)
+        return full;
       local = union(local, union(boxes[index] ?? EMPTY, before.boxes[index] ?? EMPTY));
-    });
+    }
     if (isEmpty(local)) return EMPTY;
     // A lens shows what is under it magnified and shifted: a change anywhere under it changes
     // all of it (and a lens it grows into, in turn).
@@ -943,7 +956,7 @@ export class Renderer {
             -surface.screen.x / kx,
             -surface.screen.y / ky,
           ],
-          pixel: 1 / (scale * Math.min(kx, ky)),
+          pixel: plan.compositePixel,
           backdrop: source.texture,
           viewport: { width: view[2], height: view[3] },
           frost,
@@ -1193,7 +1206,7 @@ export class Renderer {
   }
 }
 
-function planSurface(surface: SurfaceFrame, view: Box, dpr: number): Plan {
+function planSurface(surface: SurfaceFrame, view: Box, dpr: number, backdropScale: number): Plan {
   const set = arrangeShapes(surface);
   const scale = surfaceScale(surface);
   const toScreen = (box: Box): Box =>
@@ -1224,6 +1237,7 @@ function planSurface(surface: SurfaceFrame, view: Box, dpr: number): Plan {
     read,
     paint,
     footprint,
+    compositePixel: 1 / (backdropScale * Math.min(...scale)),
     sigma,
     gamma: frostGamma(material),
     width: Math.min(limit, Math.max(1, Math.ceil((surface.size.width + left + right) * dpr))),
