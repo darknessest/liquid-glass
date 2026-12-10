@@ -69,6 +69,23 @@ const area = (b: Box) => (isEmpty(b) ? 0 : (b[2] - b[0]) * (b[3] - b[1]));
 
 /** `region` with `box` added, joined with the boxes it overlaps or nearly touches. */
 export function withBox(region: Region, box: Box): Box[] {
+  return addBox(region, box, (a, b) => area(union(a, b)) <= 1.25 * (area(a) + area(b)));
+}
+
+/** Add painted pixels, joining boxes only when their union is itself a rectangle. */
+export function withPaintedBox(region: Region, box: Box): Box[] {
+  return addBox(
+    region,
+    box,
+    (a, b) =>
+      contains(a, b) ||
+      contains(b, a) ||
+      (a[0] === b[0] && a[2] === b[2] && a[1] <= b[3] && b[1] <= a[3]) ||
+      (a[1] === b[1] && a[3] === b[3] && a[0] <= b[2] && b[0] <= a[2]),
+  );
+}
+
+function addBox(region: Region, box: Box, joins: (a: Box, b: Box) => boolean): Box[] {
   if (isEmpty(box)) return [...region];
   let joined = box;
   let apart = [...region];
@@ -76,10 +93,8 @@ export function withBox(region: Region, box: Box): Box[] {
     again = false;
     const rest: Box[] = [];
     for (const other of apart) {
-      const both = union(joined, other);
-      // Joining wastes little when the bounding box is hardly larger than the two.
-      if (area(both) <= 1.25 * (area(joined) + area(other))) {
-        joined = both;
+      if (joins(joined, other)) {
+        joined = union(joined, other);
         again = true;
       } else rest.push(other);
     }

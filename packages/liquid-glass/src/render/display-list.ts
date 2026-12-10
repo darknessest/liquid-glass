@@ -9,7 +9,7 @@ import type {
   Scroller,
   SurfaceFrame,
 } from "../protocol";
-import { type Box, expand, fromRect, intersect, intersects, isEmpty, union } from "./rect";
+import { type Box, expand, fromRect, intersects, isEmpty, union } from "./rect";
 
 /** How many page changes are remembered one by one; older ones are merged into a few boxes. */
 const DAMAGE_LIMIT = 512;
@@ -469,28 +469,21 @@ export class DisplayList {
       chains.set(id, result);
       return result;
     };
-    // Clips apply in item space (capture coordinates plus scrolling), before an owned item
-    // follows its surface, so the comparison holds for owned items too.
+    const noted = new Set<number>();
     for (const item of this.items.values()) {
       const ids = chain(item.clip);
-      if (!ids.length) continue;
-      const painted = paintBox(item);
-      const [x0, y0, x1, y1] = painted;
-      const reach: Box = [x0 - 1, y0 - 1, x1 + 1, y1 + 1];
       for (const id of ids) {
         const where = changed.get(id);
+        // Owned items' transforms can change how far the clip's antialiasing reaches.
         // Places are only comparable in the same scroller's coordinates.
-        if (!where || this.clips.get(id)?.scroller !== item.scroller) {
+        if (item.owner !== 0 || !where || this.clips.get(id)?.scroller !== item.scroller) {
           this.bump(item.owner, item);
           break;
         }
-        const touched = where.map((box) => intersect(reach, box)).filter((box) => !isEmpty(box));
-        if (!touched.length) continue;
-        if (item.owner !== 0) {
-          this.bump(item.owner);
-          break;
-        }
-        for (const box of touched) this.bumpPage(item.scroller, box);
+        // Keep the bands whole until the renderer can pad them for its actual pixel scale.
+        if (noted.has(id)) continue;
+        noted.add(id);
+        for (const box of where) this.bumpPage(item.scroller, box);
       }
     }
   }
@@ -725,8 +718,7 @@ function paintBox(item: Item): Box {
  * Where a page box that only changed its rect can look different, in capture coordinates, or null
  * when anything else about it changed. Its fill, border and shadows are drawn from distances to
  * its rounded outline, so the same reasoning as for clips holds (see `outlineChange`), grown by
- * how far the border reaches in and the shadows reach out (the painter draws a shadow up to
- * 1.5 blur radii past its spread, half a blur more than `paintBox` counts).
+ * how far the border reaches in and the shadows reach out.
  */
 function boxChange(before: Item, after: Item): Box[] | null {
   if (
@@ -756,9 +748,20 @@ function boxChange(before: Item, after: Item): Box[] | null {
     })
   )
     return null;
-  const slack = Math.max(0, ...before.border, shadowReach(before.shadows));
   const r = before.rect;
   const s = after.rect;
+  // The shadow shader clamps each half-size plus spread to zero. Once clamped, moving
+  // one edge can move the shadow along the opposite edge as its centre moves.
+  if (
+    before.shadows.some(
+      (shadow) =>
+        shadow.color[3] > 0 &&
+        ((r.width !== s.width && Math.min(r.width, s.width) / 2 + shadow.spread <= 0) ||
+          (r.height !== s.height && Math.min(r.height, s.height) / 2 + shadow.spread <= 0)),
+    )
+  )
+    return null;
+  const slack = Math.max(0, ...before.border, shadowReach(before.shadows));
   return outlineChange(
     fromRect(r.x, r.y, r.width, r.height),
     fromRect(s.x, s.y, s.width, s.height),

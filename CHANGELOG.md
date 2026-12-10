@@ -55,6 +55,8 @@ Chrome, Safari, Firefox and Electron, and moves at the display's rate, up to 120
   in the bands its edges move across and at the corners that move, not over all of it, so glass
   reading the rest of it is not redrawn. Expanding a card under a sticky glass header draws 60%
   fewer surfaces and 83% fewer pixels, and costs 10 to 14% less of the GPU process's time.
+- Backdrop caches keep only pixels they have painted. Resizes also repaint shadows that collapse
+  towards the box centre and clip edges whose antialiasing reaches beyond the changed band.
 
 ### Breaking changes
 

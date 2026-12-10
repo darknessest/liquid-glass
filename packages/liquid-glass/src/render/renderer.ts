@@ -19,6 +19,7 @@ import {
   holding,
   union,
   withBox,
+  withPaintedBox,
   type Box,
   type Region,
 } from "./rect";
@@ -851,8 +852,7 @@ export class Renderer {
       );
       painted.push(pixelsToCss(pixels, scale));
     }
-    // Boxes that overlap join, so glass gliding over a still page keeps one growing box.
-    layer.valid = painted.reduce<Region>(withBox, layer.valid);
+    layer.valid = painted.reduce<Region>(withPaintedBox, layer.valid);
   }
 
   private ensureLayer(
@@ -896,11 +896,15 @@ export class Renderer {
       };
     });
     for (const box of missing) {
-      const region = intersect(
-        intersect(expand(box, MARGIN), holding(below.layer.valid, box)),
-        view,
-      );
-      const pixels = toPixels(region, scale, this.sceneWidth, this.sceneHeight);
+      const sourceBox = holding(below.layer.valid, box);
+      const region = intersect(intersect(expand(box, MARGIN), sourceBox), view);
+      // Round the source's pixel-aligned edges back to integers before clipping the copy.
+      const pixels = intersect(toPixels(region, scale, this.sceneWidth, this.sceneHeight), [
+        Math.round(sourceBox[0] * scale),
+        Math.round(sourceBox[1] * scale),
+        Math.round(sourceBox[2] * scale),
+        Math.round(sourceBox[3] * scale),
+      ]);
       if (isEmpty(pixels)) continue;
       gl.disable(gl.SCISSOR_TEST);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, source.framebuffer);
@@ -929,11 +933,9 @@ export class Renderer {
           framebuffer: target.framebuffer,
           targetWidth: this.sceneWidth,
           targetHeight: this.sceneHeight,
-          scissor: toPixels(
-            intersect(plan.footprint, region),
-            scale,
-            this.sceneWidth,
-            this.sceneHeight,
+          scissor: intersect(
+            pixels,
+            toPixels(plan.footprint, scale, this.sceneWidth, this.sceneHeight),
           ),
           fragToLocal: [
             1 / (scale * kx),
@@ -961,7 +963,7 @@ export class Renderer {
       }
       composed.push(pixelsToCss(pixels, scale));
     }
-    layer.valid = composed.reduce<Region>(withBox, layer.valid);
+    layer.valid = composed.reduce<Region>(withPaintedBox, layer.valid);
   }
 
   /** A surface's own items in its canvas space, for glass that draws its labels. */
