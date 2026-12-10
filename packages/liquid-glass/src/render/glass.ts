@@ -1,11 +1,33 @@
 import type { Material, Shape, SurfaceFrame } from "../protocol";
 import type { Frost } from "./frost";
 import { compileProgram, type GL, uniforms } from "./gl";
-import { type Box, fromRect, union, EMPTY } from "./rect";
+import { type Box, expand, fromRect, union, EMPTY } from "./rect";
 import fullscreenVertex from "./shaders/fullscreen.vert.glsl?raw";
 import glassFragment from "./shaders/glass.frag.glsl?raw";
 
 export const MAX_SHAPES = 8;
+
+// These constants are installed in the shader as well as used by the CPU bounds.
+const optics = {
+  MIN_MAGNIFY: 0.001,
+  HAIRLINE_WIDTH: 0.85,
+  LENS_REFERENCE_RADIUS: 42,
+  LENS_MIN_FIT: 0.25,
+  LENS_MAX_FIT: 1.5,
+  LENS_SHADOW_SIGMA: 9,
+  LENS_SHADOW_DROP: 6,
+  LENS_PULL: 0.155,
+  LENS_DISPERSION: 0.03,
+};
+const glassSource = glassFragment.replace(
+  "#version 300 es",
+  "#version 300 es\n" +
+    Object.entries(optics)
+      .map(
+        ([name, value]) => `#define ${name} ${Number.isInteger(value) ? value.toFixed(1) : value}`,
+      )
+      .join("\n"),
+);
 
 /** Merging, in CSS px: shapes start melting 7.33 px apart and fully merge at a 24 px radius. */
 const MERGE_START_GAP = 7.33;
@@ -13,6 +35,7 @@ const MERGE_MAX_RADIUS = 24;
 
 const UNIFORMS = [
   "uFragToLocal",
+  "uFragOrigin",
   "uLocalToScreen",
   "uViewport",
   "uPixel",
@@ -104,21 +127,117 @@ function mergeRadius(a: Shape, b: Shape): number {
   return largest * t * t * (3 - 2 * t);
 }
 
-/**
- * Where a surface reads its backdrop, in its local CSS px: every shape with room for the
- * colour fringes and for a lens that shows a little more than it covers.
+const magnification = (shape: Shape): number => (shape.magnify > 0 ? shape.magnify : 1);
+const pullOf = (material: Material): number => Math.max(0, material.pull);
+const dispersionOf = (material: Material): number => Math.min(1, Math.max(0, material.dispersion));
+const lensFit = (radius: number): number =>
+  Math.min(
+    optics.LENS_MAX_FIT,
+    Math.max(optics.LENS_MIN_FIT, radius / optics.LENS_REFERENCE_RADIUS),
+  );
+
+interface BackdropBounds {
+  readonly read: Box;
+  /** Local pixels whose colour or opacity depends on the backdrop. */
+  readonly draw: Box;
+}
+
+/** A smooth minimum can reduce the distance by at most a quarter of its blend radius.
+ * The shader blends centres, sizes and magnifications with the same convex weights.
  */
-export function readBounds(set: ShapeSet): Box {
-  let box: Box = EMPTY;
-  for (const shape of set.shapes) {
+function groupReads(
+  set: ShapeSet,
+  first: number,
+  end: number,
+  material: Material,
+  pixel: number,
+  lens: boolean,
+): BackdropBounds {
+  let extent: Box = EMPTY;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let width = 0;
+  let height = 0;
+  let radius = 1;
+  let magnify = 1;
+  let mergeReach = 0;
+  for (let index = first; index < end; index += 1) {
+    const shape = set.shapes[index];
+    if (!shape) continue;
     const r = shape.rect;
-    const magnify = Math.max(shape.magnify, 0.05);
-    const overshoot = magnify < 1 ? (1 / magnify - 1) * Math.max(r.width, r.height) * 0.5 : 0;
-    const margin = 4 + overshoot;
-    box = union(
-      box,
-      fromRect(r.x - margin, r.y - margin, r.width + 2 * margin, r.height + 2 * margin),
-    );
+    const cx = r.x + r.width / 2;
+    const cy = r.y + r.height / 2;
+    extent = union(extent, fromRect(r.x, r.y, r.width, r.height));
+    minX = Math.min(minX, cx);
+    minY = Math.min(minY, cy);
+    maxX = Math.max(maxX, cx);
+    maxY = Math.max(maxY, cy);
+    width = Math.max(width, r.width);
+    height = Math.max(height, r.height);
+    radius = Math.max(radius, Math.min(Math.max(...shape.radii), r.width / 2, r.height / 2));
+    magnify = Math.min(magnify, magnification(shape));
+    mergeReach += (set.merge[index] ?? 0) / 4;
+  }
+  if (first === end) return { read: EMPTY, draw: EMPTY };
+
+  // The coverage ramp ends half a pixel past the outline, including a compressed surface
+  // drawn at the backdrop's resolution. The hairline also samples the sharp backdrop.
+  const outline = expand(extent, mergeReach + pixel / 2);
+  const hairline = lens ? EMPTY : expand(extent, mergeReach + optics.HAIRLINE_WIDTH);
+  const zoomOut = 1 / Math.max(optics.MIN_MAGNIFY, magnify) - 1;
+  const refracted: Box = [
+    outline[0] - (maxX - outline[0]) * zoomOut,
+    outline[1] - (maxY - outline[1]) * zoomOut,
+    outline[2] + (outline[2] - minX) * zoomOut,
+    outline[3] + (outline[3] - minY) * zoomOut,
+  ];
+  // A rim or a lifted lens can add displacement and a colour fringe in either axis. A lens
+  // reads the sharp backdrop and calls groundAt there. Any body it can see in that call
+  // samples within the same body bounds calculated for groundAt in the main pass.
+  const rim = radius * pullOf(material) * (1 + dispersionOf(material));
+  const reach = lens
+    ? Math.max(
+        rim,
+        Math.max(2, Math.min(width, height)) * (optics.LENS_PULL + optics.LENS_DISPERSION),
+      )
+    : rim;
+  return { read: union(hairline, expand(refracted, reach)), draw: union(hairline, outline) };
+}
+
+/** Backdrop inputs and the pixels that use them. Pills and shadows sample no backdrop. */
+export function backdropBounds(set: ShapeSet, material: Material, pixel: number): BackdropBounds {
+  const body = groupReads(set, 0, set.bodyEnd, material, pixel, false);
+  const lens = groupReads(set, set.bodyEnd, set.lensEnd, material, pixel, true);
+  return { read: union(body.read, lens.read), draw: union(body.draw, lens.draw) };
+}
+
+/**
+ * The shader's scissor in the placeholder. The finite scissor also bounds the Gaussian tails,
+ * offset and spread of body shadows, including shared shadows. Keep the same clip as the
+ * placeholder has always used. The compositor separately clips at the full bleed footprint.
+ */
+export function placeholderBounds(set: ShapeSet, material: Material): Box {
+  const shadow = material.shadow;
+  const reach =
+    shadow && shadow.color[3] > 0
+      ? Math.max(
+          3,
+          1.5 * shadow.blur +
+            Math.max(Math.abs(shadow.x), Math.abs(shadow.y)) +
+            Math.max(0, shadow.spread),
+        )
+      : 3;
+  let box: Box = EMPTY;
+  for (const [index, shape] of set.shapes.entries()) {
+    const r = shape.rect;
+    const ring =
+      index >= set.bodyEnd && index < set.lensEnd
+        ? (3 * optics.LENS_SHADOW_SIGMA + optics.LENS_SHADOW_DROP) *
+          lensFit(Math.min(r.width, r.height) / 2)
+        : 0;
+    box = union(box, expand(fromRect(r.x, r.y, r.width, r.height), Math.max(reach, ring)));
   }
   return box;
 }
@@ -137,7 +256,9 @@ export interface GlassDraw {
   readonly targetHeight: number;
   /** Device-px region of the target to draw, top row first for framebuffers, GL order for the canvas. */
   readonly scissor: Box;
-  /** local = gl_FragCoord.xy * xy + zw */
+  /** Output-pixel origin of a packed placeholder. Subtract it before scaling. */
+  readonly fragOrigin?: readonly [number, number];
+  /** local = (gl_FragCoord.xy - fragOrigin) * xy + zw */
   readonly fragToLocal: readonly [number, number, number, number];
   readonly pixel: number;
   readonly backdrop: WebGLTexture;
@@ -165,7 +286,7 @@ export class GlassPass {
   private readonly empty: WebGLTexture;
 
   constructor(private readonly gl: GL) {
-    this.program = compileProgram(gl, "glass", fullscreenVertex, glassFragment);
+    this.program = compileProgram(gl, "glass", fullscreenVertex, glassSource);
     this.u = uniforms(gl, this.program, UNIFORMS);
     this.empty = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.empty);
@@ -201,6 +322,7 @@ export class GlassPass {
       d.fragToLocal[2],
       d.fragToLocal[3],
     );
+    gl.uniform2f(u.uFragOrigin, d.fragOrigin?.[0] ?? 0, d.fragOrigin?.[1] ?? 0);
     gl.uniform4f(u.uLocalToScreen, sx || 1, sy || 1, surface.screen.x, surface.screen.y);
     gl.uniform2f(u.uViewport, d.viewport.width, d.viewport.height);
     gl.uniform1f(u.uPixel, d.pixel);
@@ -234,7 +356,7 @@ export class GlassPass {
       this.shape.set(
         [
           Math.min(1, Math.max(0, shape.lift)),
-          shape.magnify > 0 ? shape.magnify : 1,
+          magnification(shape),
           Math.min(1, shape.alpha),
           set.merge[i] ?? 0,
         ],
@@ -256,9 +378,9 @@ export class GlassPass {
 
     gl.uniform1f(u.uDark, material.appearance === "dark" ? 1 : 0);
     gl.uniform1f(u.uBezel, Math.max(0, material.bezel));
-    gl.uniform1f(u.uPull, Math.max(0, material.pull));
+    gl.uniform1f(u.uPull, pullOf(material));
     gl.uniform1f(u.uFalloff, Math.max(0.5, material.falloff));
-    gl.uniform1f(u.uDispersion, Math.min(1, Math.max(0, material.dispersion)));
+    gl.uniform1f(u.uDispersion, dispersionOf(material));
     gl.uniform2f(u.uSharp, material.sharp, material.rimSharp);
     // Specular glass turns its highlights to the axis it is given; other glass is lit from above.
     const angle = material.lightAngle ?? null;

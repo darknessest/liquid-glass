@@ -28,9 +28,19 @@ const MAX_TAPS = 16;
  * largest cell takes larger cells, so the taps still span 2.5
  * sigma to either side.
  */
-export function frostCell(sigma: number): number {
-  const cell = Math.min(MAX_CELL, Math.max(1, sigma / CELLS_PER_SIGMA));
-  return Math.max(cell, (2.5 * sigma) / MAX_TAPS);
+function frostKernel(sigma: number): { cell: number; taps: number } {
+  const cell = Math.max(
+    Math.min(MAX_CELL, Math.max(1, sigma / CELLS_PER_SIGMA)),
+    (2.5 * sigma) / MAX_TAPS,
+  );
+  return { cell, taps: Math.min(MAX_TAPS, Math.ceil((2.5 * sigma) / cell)) };
+}
+
+/** Rounded-up Gaussian taps, a bilinear frost cell and half a downsample cell. */
+export function frostReach(sigma: number): number {
+  if (sigma <= 0) return 0;
+  const { cell, taps } = frostKernel(sigma);
+  return (taps + 1.5) * cell;
 }
 
 export interface FrostSource {
@@ -101,7 +111,7 @@ export class FrostCache {
     viewport: { width: number; height: number },
   ): Frost {
     const gl = this.gl;
-    const cell = frostCell(sigma);
+    const { cell, taps } = frostKernel(sigma);
     const width = Math.max(1, Math.ceil(viewport.width / cell));
     const height = Math.max(1, Math.ceil(viewport.height / cell));
     const id = `${key}|${sigma}|${gamma}`;
@@ -114,7 +124,7 @@ export class FrostCache {
       entry = {
         cell,
         sigma: sigma / cell,
-        taps: Math.min(MAX_TAPS, Math.ceil((2.5 * sigma) / cell)),
+        taps,
         gamma,
         width,
         height,

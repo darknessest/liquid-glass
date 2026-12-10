@@ -1,9 +1,16 @@
 import type { BackdropReading, DisplayListPatch, FrameMessage, SurfaceFrame } from "../protocol";
 import { Atlas } from "./atlas";
 import { DisplayList, surfaceScale } from "./display-list";
-import { FrostCache, frostCell, type Frost } from "./frost";
+import { FrostCache, frostReach, type Frost } from "./frost";
 import { createTarget, deleteTarget, type GL, type Target } from "./gl";
-import { arrangeShapes, frostGamma, GlassPass, readBounds, type ShapeSet } from "./glass";
+import {
+  arrangeShapes,
+  frostGamma,
+  GlassPass,
+  placeholderBounds,
+  backdropBounds,
+  type ShapeSet,
+} from "./glass";
 import { BackdropMeter } from "./measure";
 import { ItemPainter } from "./painter";
 import {
@@ -73,17 +80,12 @@ interface Slot {
   shown: Shown | null;
 }
 
-/**
- * A placeholder's pixels, by what they depend on. `whole`: inputs that change every pixel (size,
- * shadow, labels). `inside`: what shows only inside the shapes (the backdrop where the glass
- * reads, where it is on screen, and the material's frost and tone). `shapes`: one key per shape,
- * and `boxes` the local CSS px each one's change reaches (its shadow, lens ring and merging).
- */
+/** The last drawn placeholder, including its exact scissor for clearing old pixels. */
 interface Shown {
-  readonly whole: string;
-  readonly inside: string;
-  readonly shapes: readonly string[];
-  readonly boxes: readonly Box[];
+  readonly size: string;
+  readonly pixels: string;
+  readonly backdrop: string;
+  readonly scissor: Box;
 }
 
 /** A region of the GL canvas (x, y, size) to copy into a placeholder at (dx, dy). */
@@ -121,6 +123,12 @@ interface Plan {
   readonly paint: Box;
   /** Screen CSS px the surface's canvas covers. */
   readonly footprint: Box;
+  /** The compositor's scissor in backdrop device pixels. */
+  readonly compositeScissor: Box;
+  /** The placeholder's shader scissor in device pixels. */
+  readonly scissor: Box;
+  /** Placeholder pixels that depend on the backdrop alone when its surface is unchanged. */
+  readonly backdropScissor: Box;
   /** Width of a backdrop device pixel in local CSS px, for composited antialiasing. */
   readonly compositePixel: number;
   /** Frost sigma rounded to half px (0: none). */
@@ -208,7 +216,7 @@ export class Renderer {
   /** Per surface and source it reads (see `changes`). */
   private readonly watches = new Map<string, Watch>();
   /** CSS px a page change may reach past where its items are (see `render`). */
-  private pageMargin = 3;
+  private pageMargin = 32;
   private sceneWidth = 0;
   private sceneHeight = 0;
   private scrollVersion = 0;
@@ -334,9 +342,8 @@ export class Renderer {
     if (vw <= 0 || vh <= 0) return timings;
     // The backdrop is at device resolution unless the viewport is larger than a texture can be.
     const scale = Math.min(dpr, this.maxTexture / vw, this.maxTexture / vh);
-    // A page change reaches past an item's box by its anti-aliased edge and rounding to the
-    // backdrop's pixels, a device px each.
-    this.pageMargin = 3 / Math.min(1, scale);
+    // Keep the stock page-damage allowance for the item painter, including clips and rounding.
+    this.pageMargin = Math.max(32, 3 / scale);
     const pw = Math.max(1, Math.round(vw * scale));
     const ph = Math.max(1, Math.round(vh * scale));
     if (pw !== this.sceneWidth || ph !== this.sceneHeight) this.resizeScene(pw, ph);
@@ -357,7 +364,7 @@ export class Renderer {
     // 1. Plan.
     const plans = frame.surfaces
       .filter((surface) => this.slots.has(surface.id))
-      .map((surface) => planSurface(surface, view, dpr, scale))
+      .map((surface) => planSurface(surface, view, dpr, scale, pw, ph))
       .sort((a, b) => a.surface.rank - b.surface.rank || a.surface.id - b.surface.id);
     // A surface only needs to sit a level above the lower-ranked surfaces it overlaps (it reads
     // where they are, or they read where it is). Surfaces that don't overlap share a level, so
@@ -453,11 +460,9 @@ export class Renderer {
       dirty.push(plan);
       const region = this.changedRegion(plan, slot, backdrop);
       regions.set(plan, region);
-      // A compressed surface's wider antialiasing can show in the backdrop even when
-      // the changed shape is clipped out of its own placeholder.
-      if (plan.compositePixel > 1 / plan.dpr) this.damageSurface(plan.surface.id, plan.footprint);
-      else if (!isEmpty(region))
-        this.damageSurface(plan.surface.id, this.screenDamage(plan, region));
+      // Compositing runs the shader at another resolution and can draw anywhere in the
+      // footprint, including shadow tails and edges the placeholder did not draw.
+      this.damageSurface(id, plan.footprint);
     }
     const drawn = dirty.filter((plan) => !isEmpty(regions.get(plan) ?? EMPTY));
     timings.surfaces = drawn.length;
@@ -654,24 +659,6 @@ export class Renderer {
     return `${s.id}:${s.rank}:${s.screen.x},${s.screen.y},${s.screen.width},${s.screen.height}:${s.size.width}x${s.size.height}:${s.opacity}:${s.bleed.join(",")}:${s.labelsInGlass}:${this.list.ownerVersion(s.id)}:${this.scrollVersion}:${plan.dpr}`;
   }
 
-  /** Map a changed placeholder region from device px to screen CSS px. */
-  private screenDamage(plan: Plan, region: Box): Box {
-    const { surface, dpr } = plan;
-    const [top, , , left] = surface.bleed;
-    const [kx, ky] = plan.scale;
-    const { x, y } = surface.screen;
-    // In screen CSS px, a little wider for rounding to device px at either end.
-    return expand(
-      [
-        x + (region[0] / dpr - left) * kx,
-        y + (region[1] / dpr - top) * ky,
-        x + (region[2] / dpr - left) * kx,
-        y + (region[3] / dpr - top) * ky,
-      ],
-      2,
-    );
-  }
-
   private damageSurface(id: number, box: Box): void {
     this.damageVersion += 1;
     let record = this.damage.get(id);
@@ -745,83 +732,26 @@ export class Renderer {
     return true;
   }
 
-  /**
-   * The device px of a dirty placeholder whose pixels differ from what it shows (see `Shown`),
-   * and remember what it will show. Everything when its size, shadow or labels changed. Else:
-   * the shapes, if the backdrop or the material's tone changed (inside the shapes; outside them,
-   * shadows, rings and outlines depend only on the shapes and the shadow), and around each shape
-   * that changed, before and after, as far as its change reaches.
-   */
+  /** Repaint the shader's scissor, clearing pixels from its old scissor if it moved. */
   private changedRegion(plan: Plan, slot: Slot, backdrop: string): Box {
-    const surface = plan.surface;
-    const set = plan.set;
-    const full: Box = [0, 0, plan.width, plan.height];
-    const merge = set.merge.reduce((most, radius) => Math.max(most, radius), 0);
-    const shapes = set.shapes.map((shape, index) => `${JSON.stringify(shape)}:${set.merge[index]}`);
-    const boxes = set.shapes.map((shape, index) =>
-      expand(rectBox(shape.rect), changeReach(plan, index) + merge),
-    );
+    const { surface, width, height, dpr, scissor } = plan;
+    const size = `${width}x${height}:${dpr}`;
     const labels = surface.labelsInGlass
       ? `${this.list.ownerVersion(surface.id)}:${this.scrollVersion}`
       : "";
-    const whole = [
-      plan.width,
-      plan.height,
-      plan.dpr,
-      surface.bleed.join(","),
-      surface.size.width,
-      surface.size.height,
-      // Outside the shapes only the shadow, the outline and lens rings show, and of the
-      // material they use only these; the rest (frost, tone, dim, which adapting changes) shows
-      // inside the shapes, like the backdrop.
-      surface.material.kind,
-      surface.material.appearance,
-      JSON.stringify(surface.material.shadow),
+    const pixels = JSON.stringify([
+      surface.bleed,
+      surface.size,
       surface.opacity > 0,
+      surface.material,
+      surface.shapes,
       labels,
-      set.bodyEnd,
-      set.lensEnd,
-      set.shapes.length,
-    ].join("|");
-    const inside = `${backdrop}|${JSON.stringify(surface.material)}`;
+    ]);
     const before = slot.shown;
-    slot.shown = { whole, inside, shapes, boxes };
-    if (!before || before.whole !== whole) return full;
-    let local: Box = EMPTY;
-    if (before.inside !== inside) {
-      // Refraction, frost, tone and the one-pixel outline: inside the shapes, a few px past them.
-      for (const shape of set.shapes) local = union(local, expand(rectBox(shape.rect), merge + 3));
-    }
-    for (const [index, key] of shapes.entries()) {
-      if (key === before.shapes[index]) continue;
-      // A shared shadow takes its distance from the offset bodies and its alpha from the
-      // nearest unshifted body. Changing one body can change the shadow cast by another.
-      if (index < set.bodyEnd && set.bodyEnd > 1 && (surface.material.shadow?.color[3] ?? 0) > 0)
-        return full;
-      local = union(local, union(boxes[index] ?? EMPTY, before.boxes[index] ?? EMPTY));
-    }
-    if (isEmpty(local)) return EMPTY;
-    // A lens shows what is under it magnified and shifted: a change anywhere under it changes
-    // all of it (and a lens it grows into, in turn).
-    for (let grown = true; grown;) {
-      grown = false;
-      for (let index = set.bodyEnd; index < set.lensEnd; index += 1) {
-        const lens = boxes[index];
-        if (!lens || contains(local, lens) || !intersects(local, lens)) continue;
-        local = union(local, lens);
-        grown = true;
-      }
-    }
-    const [top, , , left] = surface.bleed;
-    const region = toPixels(
-      expand([local[0] + left, local[1] + top, local[2] + left, local[3] + top], 1 / plan.dpr),
-      plan.dpr,
-      plan.width,
-      plan.height,
-    );
-    // Splitting a placeholder that changed nearly everywhere saves nothing.
-    const area = (box: Box) => (box[2] - box[0]) * (box[3] - box[1]);
-    return area(region) > 0.7 * area(full) ? full : region;
+    slot.shown = { size, pixels, backdrop, scissor };
+    if (!before || before.size !== size) return [0, 0, width, height];
+    if (before.pixels !== pixels) return union(before.scissor, scissor);
+    return before.backdrop === backdrop ? EMPTY : plan.backdropScissor;
   }
 
   /** Paint the page into `level`'s layer where `need` asks. */
@@ -946,10 +876,7 @@ export class Renderer {
           framebuffer: target.framebuffer,
           targetWidth: this.sceneWidth,
           targetHeight: this.sceneHeight,
-          scissor: intersect(
-            pixels,
-            toPixels(plan.footprint, scale, this.sceneWidth, this.sceneHeight),
-          ),
+          scissor: intersect(pixels, plan.compositeScissor),
           fragToLocal: [
             1 / (scale * kx),
             1 / (scale * ky),
@@ -1064,27 +991,12 @@ export class Renderer {
     view: Box,
   ): void {
     const surface = plan.surface;
-    const { width, height, dpr } = plan;
-    const [top, right, bottom, left] = surface.bleed;
+    const { dpr } = plan;
+    const [top, , , left] = surface.bleed;
     const canvasHeight = this.canvas.height;
     // The canvas's framebuffer is bottom-up: canvas row y is GL row (height - 1 - y).
     if (surface.opacity <= 0 || plan.set.shapes.length === 0) return;
-    // Only the shapes and what they cast need the shader; the rest stays clear.
-    const drawn = intersect(localDrawBounds(plan), [
-      -left,
-      -top,
-      surface.size.width + right,
-      surface.size.height + bottom,
-    ]);
-    const local = intersect(
-      toPixels(
-        [drawn[0] + left, drawn[1] + top, drawn[2] + left, drawn[3] + top],
-        dpr,
-        width,
-        height,
-      ),
-      region,
-    );
+    const local = intersect(plan.scissor, region);
     if (isEmpty(local)) return;
     gpu.glass.draw({
       surface,
@@ -1098,7 +1010,8 @@ export class Renderer {
         x + local[2],
         canvasHeight - y - local[1],
       ],
-      fragToLocal: [1 / dpr, -1 / dpr, -x / dpr - left, (canvasHeight - y) / dpr - top],
+      fragOrigin: [x, canvasHeight - y],
+      fragToLocal: [1 / dpr, -1 / dpr, -left, -top],
       pixel: 1 / dpr,
       backdrop: backdrop.texture,
       viewport: { width: view[2], height: view[3] },
@@ -1206,7 +1119,14 @@ export class Renderer {
   }
 }
 
-function planSurface(surface: SurfaceFrame, view: Box, dpr: number, backdropScale: number): Plan {
+function planSurface(
+  surface: SurfaceFrame,
+  view: Box,
+  dpr: number,
+  backdropScale: number,
+  backdropWidth: number,
+  backdropHeight: number,
+): Plan {
   const set = arrangeShapes(surface);
   const scale = surfaceScale(surface);
   const toScreen = (box: Box): Box =>
@@ -1218,18 +1138,55 @@ function planSurface(surface: SurfaceFrame, view: Box, dpr: number, backdropScal
           surface.screen.x + box[2] * scale[0],
           surface.screen.y + box[3] * scale[1],
         ];
-  const read = intersect(toScreen(readBounds(set)), view);
+  const [top, right, bottom, left] = surface.bleed;
+  const local: Box = [-left, -top, surface.size.width + right, surface.size.height + bottom];
+  const compositeScissor = toPixels(
+    intersect(toScreen(local), view),
+    backdropScale,
+    backdropWidth,
+    backdropHeight,
+  );
+  const footprint = pixelsToCss(compositeScissor, backdropScale);
+  const compositePixel = 1 / (backdropScale * Math.min(...scale));
   const material = surface.material;
   const sigma = material.frost >= 0.5 ? Math.round(material.frost * 2) / 2 : 0;
-  // Frost reaches 2.5 sigma and a cell past what glass reads (see frost.ts).
-  const cell = frostCell(sigma);
-  const paint = sigma > 0 ? intersect(expand(read, 2.5 * sigma + cell + 2), view) : read;
-  const [top, right, bottom, left] = surface.bleed;
-  const footprint = intersect(
-    toScreen([-left, -top, surface.size.width + right, surface.size.height + bottom]),
-    view,
-  );
+  const bounds = backdropBounds(set, material, Math.max(1 / dpr, compositePixel));
+  const sample = toScreen(bounds.read);
+  // Textures clamp at the viewport edges. Keep an edge texel valid even when all samples
+  // on one axis are outside it, and include the neighbour used by linear filtering.
+  const texel = Math.max(view[2] / backdropWidth, view[3] / backdropHeight);
+  const read: Box = isEmpty(sample)
+    ? EMPTY
+    : [
+        Math.max(0, Math.min(sample[0] - texel, view[2] - texel)),
+        Math.max(0, Math.min(sample[1] - texel, view[3] - texel)),
+        Math.min(view[2], Math.max(sample[2] + texel, texel)),
+        Math.min(view[3], Math.max(sample[3] + texel, texel)),
+      ];
+  // The downsample shader sizes cells from the source width. Allow for any difference
+  // between the two screen-to-texture ratios when the backdrop dimensions are rounded.
+  const frostDrift =
+    sigma > 0 ? Math.abs((backdropWidth / view[2]) * (view[3] / backdropHeight) - 1) * view[3] : 0;
+  const paint = isEmpty(read)
+    ? EMPTY
+    : intersect(expand(read, frostReach(sigma) + frostDrift), view);
   const limit = 8192;
+  const width = Math.min(limit, Math.max(1, Math.ceil((surface.size.width + left + right) * dpr)));
+  const height = Math.min(
+    limit,
+    Math.max(1, Math.ceil((surface.size.height + top + bottom) * dpr)),
+  );
+  const placeholderPixels = (drawn: Box): Box =>
+    isEmpty(drawn) || surface.opacity <= 0
+      ? EMPTY
+      : toPixels(
+          [drawn[0] + left, drawn[1] + top, drawn[2] + left, drawn[3] + top],
+          dpr,
+          width,
+          height,
+        );
+  const scissor = placeholderPixels(intersect(placeholderBounds(set, material), local));
+  const backdropScissor = intersect(scissor, placeholderPixels(bounds.draw));
   return {
     surface,
     set,
@@ -1237,78 +1194,17 @@ function planSurface(surface: SurfaceFrame, view: Box, dpr: number, backdropScal
     read,
     paint,
     footprint,
-    compositePixel: 1 / (backdropScale * Math.min(...scale)),
+    scissor,
+    backdropScissor,
+    compositeScissor,
+    compositePixel,
     sigma,
     gamma: frostGamma(material),
-    width: Math.min(limit, Math.max(1, Math.ceil((surface.size.width + left + right) * dpr))),
-    height: Math.min(limit, Math.max(1, Math.ceil((surface.size.height + top + bottom) * dpr))),
+    width,
+    height,
     dpr,
     level: 0,
   };
-}
-
-function rectBox(rect: { x: number; y: number; width: number; height: number }): Box {
-  return fromRect(rect.x, rect.y, rect.width, rect.height);
-}
-
-/**
- * How far past its rect a change of shape `index` can change pixels, before merging: a body
- * moves its shadow and outline, a lens or thumb its ring of shadow (see glass.frag), a pill only
- * itself. Plus 3 px for antialiasing and rounding.
- */
-function changeReach(plan: Plan, index: number): number {
-  const set = plan.set;
-  const shape = set.shapes[index];
-  if (!shape) return 0;
-  if (index < set.bodyEnd) {
-    const shadow = plan.surface.material.shadow;
-    if (!shadow || shadow.color[3] <= 0) return 3;
-    return (
-      1.5 * shadow.blur +
-      Math.max(Math.abs(shadow.x), Math.abs(shadow.y)) +
-      Math.max(0, shadow.spread) +
-      3
-    );
-  }
-  if (index < set.lensEnd) {
-    const fit = Math.min(
-      1.5,
-      Math.max(0.25, Math.min(shape.rect.width, shape.rect.height) / 2 / 42),
-    );
-    // The ring: 3 sigma (9 px) past the edge, dropped 6 px.
-    return 33 * fit + 3;
-  }
-  return 3;
-}
-
-/** Local CSS px a surface's shader touches: shapes plus shadow, hairline and lens ring. */
-function localDrawBounds(plan: Plan): Box {
-  const material = plan.surface.material;
-  const shadow = material.shadow;
-  let reach = 3;
-  if (shadow && shadow.color[3] > 0)
-    reach = Math.max(
-      reach,
-      1.5 * shadow.blur +
-        Math.max(Math.abs(shadow.x), Math.abs(shadow.y)) +
-        Math.max(0, shadow.spread),
-    );
-  let box: Box = EMPTY;
-  plan.set.shapes.forEach((shape, index) => {
-    let extra = reach;
-    if (index >= plan.set.bodyEnd && index < plan.set.lensEnd) {
-      const fit = Math.min(
-        1.5,
-        Math.max(0.25, Math.min(shape.rect.width, shape.rect.height) / 2 / 42),
-      );
-      extra = Math.max(extra, 33 * fit);
-    }
-    box = union(
-      box,
-      expand(fromRect(shape.rect.x, shape.rect.y, shape.rect.width, shape.rect.height), extra),
-    );
-  });
-  return box;
 }
 
 /** The screen CSS px box of a surface's body shapes, where its backdrop is measured. */

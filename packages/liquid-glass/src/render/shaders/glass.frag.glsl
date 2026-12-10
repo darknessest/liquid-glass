@@ -19,6 +19,7 @@ precision highp int;
 out vec4 outColor;
 
 uniform vec4 uFragToLocal;
+uniform vec2 uFragOrigin;
 uniform vec4 uLocalToScreen;
 uniform vec2 uViewport;
 // local CSS px per output pixel, the width of the anti-aliasing ramp
@@ -285,7 +286,6 @@ const float BEVEL = 1.2;
 const float SHINE_POWER = 3.0;
 const float SHEEN_DEPTH = 6.0;
 const float SHADE = 0.019;
-const float HAIRLINE_WIDTH = 0.85;
 
 float bevelGleam(vec2 n, float tilt, vec3 light) {
   vec3 surface = vec3(n * sin(tilt), cos(tilt));
@@ -331,7 +331,7 @@ vec3 bodyColor(vec2 p, Field f) {
   float pull = rimPull(within, radius);
   float spread = uDispersion * pull / max(radius * uPull, 1e-3);
   vec2 shift = -f.n * pull;
-  vec2 at = f.c + (p - f.c) / max(f.magnify, 1e-3);
+  vec2 at = f.c + (p - f.c) / max(f.magnify, MIN_MAGNIFY);
   vec3 seen;
   if (spread > 1e-3) {
     seen = vec3(
@@ -413,12 +413,12 @@ vec4 lensAt(vec2 p, vec4 under) {
   float cover = coverage(f.d) * f.alpha;
   float halfMin = max(min(f.h.x, f.h.y), 1.0);
   // Lens numbers are tuned for a lens about 84 px tall and scale with it.
-  float fit = clamp(halfMin / 42.0, 0.25, 1.5);
+  float fit = clamp(halfMin / LENS_REFERENCE_RADIUS, LENS_MIN_FIT, LENS_MAX_FIT);
   float lift = clamp(f.lift, 0.0, 1.0);
 
   // A lifted lens casts a soft ring of shadow just past its edge.
-  float sigma = 9.0 * fit;
-  float drop = groupDistance(uBodyEnd, uLensEnd, p - vec2(0.0, 6.0 * fit));
+  float sigma = LENS_SHADOW_SIGMA * fit;
+  float drop = groupDistance(uBodyEnd, uLensEnd, p - vec2(0.0, LENS_SHADOW_DROP * fit));
   float ring = gaussianEdge((drop + min(36.0 * fit, halfMin * 0.9)) / sigma) - gaussianEdge(drop / sigma);
   float shade = clamp(0.06 * lift * f.alpha * ring * (1.0 - cover), 0.0, 1.0);
   vec4 result = vec4(under.rgb * (1.0 - shade), under.a + shade * (1.0 - under.a));
@@ -436,11 +436,11 @@ vec4 lensAt(vec2 p, vec4 under) {
   float lensBand = max(0.1 * size, 1.0);
   float t = clamp(within / lensBand, 0.0, 1.0);
   float lensCurve = 1.0 - sqrt(max(t * (2.0 - t), 0.0));
-  vec2 lensShift = -f.n * 0.155 * size * lensCurve;
+  vec2 lensShift = -f.n * LENS_PULL * size * lensCurve;
   vec2 shift = mix(bodyShift, lensShift, lift);
   // Fringes only right at the rim, where the bend is steepest.
-  float split = mix(uDispersion * bodyPull, 0.03 * size * lensCurve * lensCurve, lift);
-  vec2 at = f.c + (p - f.c) / max(f.magnify, 1e-3) + shift;
+  float split = mix(uDispersion * bodyPull, LENS_DISPERSION * size * lensCurve * lensCurve, lift);
+  vec2 at = f.c + (p - f.c) / max(f.magnify, MIN_MAGNIFY) + shift;
   vec3 seen;
   if (split > 0.01) {
     seen = vec3(groundOpaque(at - f.n * split).r, groundOpaque(at).g, groundOpaque(at + f.n * split).b);
@@ -458,7 +458,7 @@ vec4 lensAt(vec2 p, vec4 under) {
 }
 
 void main() {
-  vec2 p = gl_FragCoord.xy * uFragToLocal.xy + uFragToLocal.zw;
+  vec2 p = (gl_FragCoord.xy - uFragOrigin) * uFragToLocal.xy + uFragToLocal.zw;
   vec4 color = groundAt(p);
   if (uLensEnd > uBodyEnd) color = lensAt(p, color);
   outColor = color * uOpacity;

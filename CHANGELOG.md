@@ -56,6 +56,11 @@ Chrome, Safari, Firefox and Electron, and moves at the display's rate, up to 120
 - Backdrop caches keep only pixels they have painted. Damage accounts for antialiasing at clip
   edges, wider edges on compressed glass, and shadows shared by several shapes. When changes
   across many scrollers fill the damage history, older changes count as one page-wide change.
+- Backdrop tracking includes the shader's magnification, edge coverage, colour fringes and
+  frost reach at both draw scales. A backdrop-only change redraws the pixels that read it. A
+  change to the glass itself redraws its shader scissor and clears the old scissor where it
+  moved. A changed surface invalidates its full footprint in stacked backdrops. Packed draws
+  use the same local pixel coordinates wherever the canvas puts them.
 
 ### Breaking changes
 
