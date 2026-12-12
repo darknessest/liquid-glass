@@ -16,7 +16,7 @@ import {
   chain,
   pointIn,
   prefersReducedMotion,
-  rectIn,
+  relativeRect,
   useControllable,
   useDragPad,
   useGlassEngine,
@@ -148,10 +148,13 @@ export function GlassSegmented({
     const items = [...bar.querySelectorAll<HTMLButtonElement>(segmentSelector)].filter(
       (item) => item.closest("[data-lg-segmented]") === bar,
     );
+    const width = bar.offsetWidth;
+    const height = bar.offsetHeight;
+    const bounds = bar.getBoundingClientRect();
     const measured = {
       layout: {
-        bar: { x: 0, y: 0, width: bar.offsetWidth, height: bar.offsetHeight },
-        segments: items.map((item) => rectIn(item, bar)),
+        bar: { x: 0, y: 0, width, height },
+        segments: items.map((item) => relativeRect(item, bounds, width, height)),
         disabled: items.map((item) => item.disabled),
         dpr: window.devicePixelRatio || 1,
       },
@@ -201,8 +204,10 @@ export function GlassSegmented({
       for (const item of bar.querySelectorAll(segmentSelector)) resize.observe(item);
     };
     observeAll();
-    const mutations = new MutationObserver(() => {
-      observeAll();
+    const mutations = new MutationObserver((records) => {
+      // A disabled or renamed segment still needs layout, but observing it again would
+      // queue a second layout for the initial size of every item.
+      if (records.some((record) => record.type === "childList")) observeAll();
       relayout();
     });
     mutations.observe(bar, {

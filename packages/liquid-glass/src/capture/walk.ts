@@ -838,7 +838,7 @@ export class Walker {
         }
       }
       const fill = style.justify && index < lines.length - 1;
-      const draft = this.run(this.key(node, index), text, style, box, input.zoom, base, fill);
+      const draft = this.run(this.key(node, index), text, style, box, input.zoom, base, fill, true);
       if (draft) this.adopt(draft, record);
     }
     return record;
@@ -853,6 +853,7 @@ export class Walker {
     zoom: number,
     base: { owner: number; scroller: number; clip: number; opacity: number },
     fill: boolean,
+    reusable = false,
   ): BitmapDraft | null {
     if (box.width <= 0 || box.height <= 0) return null;
     const run = { text, style, box, zoom, dpr: this.dpr, fill };
@@ -861,7 +862,11 @@ export class Walker {
     if (!resource) {
       const drawn = drawRun(run);
       if (!drawn) return null;
-      resource = this.store.putSync(cacheKey, drawn.image);
+      // Only ordinary DOM text joins the idle cache. Keep form values out and avoid
+      // uploading a run just to cache it if the same pass retires it before send.
+      const keep =
+        reusable && text.length <= 128 && drawn.image.width * drawn.image.height <= 32768;
+      resource = this.store.putSync(cacheKey, drawn.image, keep);
       resource.meta = drawn.meta;
     }
     const meta = resource.meta;

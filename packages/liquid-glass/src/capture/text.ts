@@ -525,7 +525,9 @@ export function drawRun(run: Run): { image: ImageBitmap; meta: RunMeta } | null 
 
   if (!drawCanvas) {
     drawCanvas = new OffscreenCanvas(pixelWidth, pixelHeight);
-    drawContext = drawCanvas.getContext("2d");
+    // Every run is immediately snapshotted and uploaded to the worker's atlas. Avoid
+    // allocating a separate GPU backing store for each small, short-lived line of text.
+    drawContext = drawCanvas.getContext("2d", { willReadFrequently: true });
   } else {
     drawCanvas.width = pixelWidth;
     drawCanvas.height = pixelHeight;

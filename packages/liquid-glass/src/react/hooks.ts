@@ -269,13 +269,27 @@ export function useSurfaceMotion(
 
 /** An element's border box in another element's px (before either's transforms). */
 export function rectIn(element: Element, container: HTMLElement): Rect {
+  return relativeRect(
+    element,
+    container.getBoundingClientRect(),
+    container.offsetWidth,
+    container.offsetHeight,
+  );
+}
+
+/** Use the same container measurement for all siblings in one synchronous layout pass. */
+export function relativeRect(
+  element: Element,
+  bounds: DOMRect,
+  width: number,
+  height: number,
+): Rect {
   const a = element.getBoundingClientRect();
-  const b = container.getBoundingClientRect();
-  const sx = container.offsetWidth / (b.width || 1);
-  const sy = container.offsetHeight / (b.height || 1);
+  const sx = width / (bounds.width || 1);
+  const sy = height / (bounds.height || 1);
   return {
-    x: (a.left - b.left) * sx,
-    y: (a.top - b.top) * sy,
+    x: (a.left - bounds.left) * sx,
+    y: (a.top - bounds.top) * sy,
     width: a.width * sx,
     height: a.height * sy,
   };

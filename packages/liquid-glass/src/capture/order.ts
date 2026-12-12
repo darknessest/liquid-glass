@@ -101,12 +101,24 @@ const STEP = 1024;
 const MIN_GAP = 1e-4;
 const LIMIT = 1e12;
 
+function alreadyOrdered(sequence: readonly Draft[]): boolean {
+  let last = Number.NEGATIVE_INFINITY;
+  for (const { order } of sequence) {
+    if (!Number.isFinite(order) || order <= last || Math.abs(order) > LIMIT) return false;
+    last = order;
+  }
+  return true;
+}
+
 /**
  * Give every draft an order that increases along `sequence`, keeping as many previous orders as
  * possible. `changed` is called for each draft whose order changed.
  */
 export function assignOrders(sequence: readonly Draft[], changed: (draft: Draft) => void): void {
   const n = sequence.length;
+  // Recapturing the same items in the same order needs no subsequence or renumbering.
+  if (alreadyOrdered(sequence)) return;
+
   const tails: number[] = [];
   const previous = new Int32Array(n).fill(-1);
   for (let index = 0; index < n; index += 1) {

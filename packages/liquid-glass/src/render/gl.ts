@@ -92,12 +92,13 @@ export function setSampling(gl: GL, filter: number): void {
 
 /**
  * A float texture used as a table the shaders read with texelFetch: scroll offsets, clips and
- * surface transforms. Grown by reallocation, so callers re-upload after `ensure` reports growth.
+ * surface transforms. Each table belongs to one WebGL context and is recreated on restore.
  */
 export class DataTexture {
   texture: WebGLTexture;
   width: number;
   height = 0;
+  private previous: Float32Array | null = null;
 
   constructor(
     private readonly gl: GL,
@@ -107,9 +108,13 @@ export class DataTexture {
     this.texture = gl.createTexture();
   }
 
-  /** Upload `data` (RGBA float texels, row-major at `width` texels per row). */
-  upload(data: Float32Array, texels: number): void {
+  /** Upload an immutable table of RGBA float texels, row-major at `width` texels per row. */
+  upload(data: Float32Array): void {
+    // The lens can move for many frames while all its scrollers and owners stay put.
+    if (this.previous === data || (this.previous && sameFloats(this.previous, data))) return;
+    this.previous = data;
     const gl = this.gl;
+    const texels = data.length / 4;
     const rows = Math.max(1, Math.ceil(texels / this.width));
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     if (rows > this.height) {
@@ -123,9 +128,12 @@ export class DataTexture {
     // These flags would otherwise rescale the table by its fourth component.
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    const needed = rows * this.width * 4;
+    // All shader indices refer to live entries. Most scroll and clip tables fit in a
+    // fraction of one row, so send just those texels and avoid allocating a padded copy.
+    const width = rows === 1 ? texels : this.width;
+    const needed = rows * width * 4;
     const padded = data.length >= needed ? data : grow(data, needed);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.width, rows, gl.RGBA, gl.FLOAT, padded, 0);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, gl.RGBA, gl.FLOAT, padded, 0);
   }
 
   dispose(): void {
@@ -137,4 +145,10 @@ function grow(data: Float32Array, length: number): Float32Array {
   const out = new Float32Array(length);
   out.set(data);
   return out;
+}
+
+export function sameFloats(a: Float32Array, b: Float32Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) if (a[index] !== b[index]) return false;
+  return true;
 }

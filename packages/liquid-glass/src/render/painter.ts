@@ -84,10 +84,10 @@ export class ItemPainter {
     }
     gl.bindVertexArray(null);
     // Empty tables still need storage so texelFetch has something to read.
-    this.scroll.upload(new Float32Array(4), 1);
-    this.scrollOnly.upload(new Float32Array(4), 1);
-    this.owners.upload(new Float32Array(8), 2);
-    this.clips.upload(new Float32Array(12), 3);
+    this.scroll.upload(new Float32Array(4));
+    this.scrollOnly.upload(new Float32Array(4));
+    this.owners.upload(new Float32Array(8));
+    this.clips.upload(new Float32Array(12));
   }
 
   /** Bring instance data and the clip table up to date with the display list. */
@@ -104,16 +104,15 @@ export class ItemPainter {
       this.groups = groups;
     }
     if (rebuilt || clipVersion !== this.clipVersion) {
-      const clips = list.clipData();
-      this.clips.upload(clips.data, Math.max(1, clips.count) * 3);
+      this.clips.upload(list.clipData());
       this.clipVersion = clipVersion;
     }
   }
 
   /** Per-frame tables: scroll offsets per scroller, transform and base offset per owner slot. */
   setFrame(scrollOffsets: Float32Array, ownerTable: Float32Array): void {
-    this.scroll.upload(scrollOffsets, Math.max(1, scrollOffsets.length / 4));
-    this.owners.upload(ownerTable, Math.max(2, ownerTable.length / 4));
+    this.scroll.upload(scrollOffsets);
+    this.owners.upload(ownerTable);
   }
 
   hasItems(owner: number): boolean {
@@ -142,7 +141,7 @@ export class ItemPainter {
     gl.uniform4f(u.uCull, x0, y0, x1, y1);
     gl.uniform1i(u.uOnly, options.only ? 1 : 0);
     if (options.only) {
-      this.scrollOnly.upload(options.only, Math.max(1, options.only.length / 4));
+      this.scrollOnly.upload(options.only);
       this.bind(UNIT_SCROLL, this.scrollOnly.texture, u.uScroll);
     } else this.bind(UNIT_SCROLL, this.scroll.texture, u.uScroll);
     this.bind(UNIT_OWNERS, this.owners.texture, u.uOwners);

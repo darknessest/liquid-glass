@@ -1,10 +1,8 @@
 /**
  * Every bitmap the capture sends: text runs, icons, images, gradients and live frames. Bitmaps
  * are shared by a content key and reference-counted by the items drawing them. When the last
- * item lets go, a bitmap that took a decode to make (an image, an icon) is kept a little longer
- * within a pixel budget, so one that comes back after a re-render or a scroll shows at once;
- * bitmaps drawn synchronously (text runs, gradients) are released straight away, since a text
- * line that changed rarely comes back and drawing it again costs microseconds.
+ * item lets go, decoded images and icons share a bounded cache with small text runs. Tabs
+ * and lists often bring the same labels back. Do not retain large runs or gradients.
  *
  * Uploads and releases queue up here and leave with the next patch. A bitmap released before it
  * was ever sent is closed locally and never mentioned to the worker.
@@ -59,8 +57,8 @@ export class BitmapStore {
   }
 
   /** A resource whose bitmap is ready now. */
-  putSync(key: string, image: ImageBitmap): Resource {
-    const resource = this.create(key, false, false);
+  putSync(key: string, image: ImageBitmap, keep = false): Resource {
+    const resource = this.create(key, false, keep);
     this.ready(resource, image);
     return resource;
   }
@@ -139,7 +137,7 @@ export class BitmapStore {
       this.byKey.delete(resource.key);
       return;
     }
-    if (!resource.keep) {
+    if (!resource.keep || (resource.meta && !this.sent.has(resource.bitmap))) {
       this.free(resource);
       return;
     }

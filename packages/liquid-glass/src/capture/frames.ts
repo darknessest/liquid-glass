@@ -208,17 +208,20 @@ export class Frames {
   /** Flat [id, dx, dy, ...] scroll movement per scroller since its base. */
   deltas(): Float32Array {
     const out = new Float32Array(this.scrollers.size * 3);
+    // The fixed layer cancels the very same viewport movement. Read the page once.
+    const viewport = this.scrollers.get(VIEWPORT);
+    const dx = viewport ? scrollX - viewport.baseX : 0;
+    const dy = viewport ? scrollY - viewport.baseY : 0;
     let at = 0;
     for (const state of this.scrollers.values()) {
       let x: number;
       let y: number;
       if (state.id === VIEWPORT) {
-        x = scrollX - state.baseX;
-        y = scrollY - state.baseY;
+        x = dx;
+        y = dy;
       } else if (state.id === FIXED) {
-        const viewport = this.scrollers.get(VIEWPORT);
-        x = viewport ? viewport.baseX - scrollX : 0;
-        y = viewport ? viewport.baseY - scrollY : 0;
+        x = -dx;
+        y = -dy;
       } else if (state.el) {
         x = (state.el.scrollLeft - state.baseX) * state.zoom;
         y = (state.el.scrollTop - state.baseY) * state.zoom;

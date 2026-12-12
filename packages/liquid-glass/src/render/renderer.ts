@@ -2,7 +2,7 @@ import type { BackdropReading, DisplayListPatch, FrameMessage, SurfaceFrame } fr
 import { Atlas } from "./atlas";
 import { DisplayList, surfaceScale } from "./display-list";
 import { FrostCache, frostCell, type Frost } from "./frost";
-import { createTarget, deleteTarget, type GL, type Target } from "./gl";
+import { createTarget, deleteTarget, sameFloats, type GL, type Target } from "./gl";
 import { arrangeShapes, frostGamma, GlassPass, readBounds, type ShapeSet } from "./glass";
 import { BackdropMeter } from "./measure";
 import { ItemPainter } from "./painter";
@@ -1137,12 +1137,6 @@ function frostId(level: Level, sigma: number, gamma: number): string {
 
 function pixelsToCss(pixels: Box, scale: number): Box {
   return [pixels[0] / scale, pixels[1] / scale, pixels[2] / scale, pixels[3] / scale];
-}
-
-function sameFloats(a: Float32Array, b: Float32Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let index = 0; index < a.length; index += 1) if (a[index] !== b[index]) return false;
-  return true;
 }
 
 function roundUp(value: number, step: number): number {
