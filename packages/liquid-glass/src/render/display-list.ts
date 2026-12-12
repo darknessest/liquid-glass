@@ -212,9 +212,9 @@ export class DisplayList {
   }
 
   /** Clip table: three texels per clip (rect, radii, [scroller, parent, 0, 0]). */
-  clipData(): { data: Float32Array; count: number } {
+  clipData(): Float32Array {
     this.ensureTables();
-    return { data: this.clipTable, count: this.clipIndex.size };
+    return this.clipTable;
   }
 
   /**
@@ -319,22 +319,20 @@ export class DisplayList {
    * frame's scroll offsets. Equal stamps mean the page looks the same there.
    */
   pageStamp(read: Box, offsets: Float32Array): number {
-    let stamp = this.damageFloor;
     // Item boxes may grow a little in the painter (shadows, anti-aliasing).
     const area = expand(read, 32);
-    for (const entry of this.damage) {
-      if (entry.version <= stamp) continue;
-      if (!entry.box) {
-        stamp = entry.version;
-        continue;
-      }
+    // Appends are in version order, so the first match from the end is the newest.
+    for (let i = this.damage.length - 1; i >= 0; i--) {
+      const entry = this.damage[i];
+      if (!entry) continue;
+      if (!entry.box) return entry.version;
       const index = this.scrollerIndex.get(entry.scroller) ?? 0;
       const dx = offsets[index * 4] ?? 0;
       const dy = offsets[index * 4 + 1] ?? 0;
       const [x0, y0, x1, y1] = entry.box;
-      if (intersects([x0 + dx, y0 + dy, x1 + dx, y1 + dy], area)) stamp = entry.version;
+      if (intersects([x0 + dx, y0 + dy, x1 + dx, y1 + dy], area)) return entry.version;
     }
-    return stamp;
+    return this.damageFloor;
   }
 
   /** Everything drawn inside `changed` clips, or clips nested in them. */
